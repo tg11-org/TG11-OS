@@ -2752,36 +2752,14 @@ static void ensure_theme_files(void)
 		fs_write_text("/scripts/hexrain.bas",
 			"5 REM === HEX RAIN / Matrix-style hex cascade ===\n"
 			"10 CLS\n"
-			"20 DIM H$(16)\n"
-			"30 H$(0) = \"0\"\n"
-			"31 H$(1) = \"1\"\n"
-			"32 H$(2) = \"2\"\n"
-			"33 H$(3) = \"3\"\n"
-			"34 H$(4) = \"4\"\n"
-			"35 H$(5) = \"5\"\n"
-			"36 H$(6) = \"6\"\n"
-			"37 H$(7) = \"7\"\n"
-			"38 H$(8) = \"8\"\n"
-			"39 H$(9) = \"9\"\n"
-			"40 H$(10) = \"A\"\n"
-			"41 H$(11) = \"B\"\n"
-			"42 H$(12) = \"C\"\n"
-			"43 H$(13) = \"D\"\n"
-			"44 H$(14) = \"E\"\n"
-			"45 H$(15) = \"F\"\n"
-			"50 FOR ROW = 1 TO 500\n"
-			"60 LET L$ = \"\"\n"
-			"70 FOR COL = 1 TO 40\n"
-			"80 LET D = RND(16)\n"
-			"90 LET L$ = L$ + H$(D)\n"
-			"95 IF COL < 40 THEN 97\n"
-			"96 GOTO 100\n"
-			"97 LET L$ = L$ + \" \"\n"
-			"100 NEXT COL\n"
-			"110 PRINT L$\n"
-			"120 NEXT ROW\n"
-			"130 PRINT \"=== HEX RAIN COMPLETE ===\"\n"
-			"140 END\n");
+			"20 FOR R = 1 TO 500\n"
+			"30 FOR C = 1 TO 40\n"
+			"40 PRINT MID$(\"0123456789ABCDEF\", RND(16) + 1, 1); \" \";\n"
+			"50 NEXT C\n"
+			"60 PRINT\n"
+			"70 NEXT R\n"
+			"80 PRINT \"=== HEX RAIN COMPLETE ===\"\n"
+			"90 END\n");
 	}
 	if (fs_read_text("/scripts/hexrain.sh", &existing) != 0)
 	{
@@ -5611,6 +5589,21 @@ static void speaker_beep(unsigned int freq_hz, unsigned int duration_ms)
 	speaker_stop();
 }
 
+/* Waits duration_ms while watching for Ctrl+C. Returns 1 if a cancel was
+   requested (the request is left pending for the caller to take). */
+static int speaker_wait_cancelable(unsigned int duration_ms)
+{
+	unsigned long deadline = timer_ticks() + (unsigned long)duration_ms / 10;
+	if (deadline == timer_ticks()) deadline++;
+	while (timer_ticks() < deadline)
+	{
+		terminal_poll_control_hotkeys();
+		if (terminal_cancel_requested) return 1;
+		task_yield();
+	}
+	return 0;
+}
+
 /* Note name to frequency lookup for play command */
 static unsigned int note_to_freq(char note, int sharp, int octave)
 {
@@ -5697,15 +5690,15 @@ static void cmd_play(const char *args)
 		}
 		freq = note_to_freq(letter, sharp, octave);
 		if (freq > 0)
-			speaker_beep(freq, dur);
-		else
 		{
-			/* 'R' or 'r' for rest */
-			if (letter == 'R' || letter == 'r')
-			{
-				unsigned long dl = timer_ticks() + (unsigned long)dur / 10;
-				while (timer_ticks() < dl) task_yield();
-			}
+			speaker_play_tone(freq);
+			speaker_wait_cancelable(dur);
+			speaker_stop();
+		}
+		else if (letter == 'R' || letter == 'r')
+		{
+			/* Rest */
+			speaker_wait_cancelable(dur);
 		}
 		/* Check for cancel */
 		terminal_poll_control_hotkeys();
@@ -12352,6 +12345,50 @@ static int gui_create_terminal_window(void)
 /* Theme file format: one theme per line, 20 hex fields separated by spaces.
    First field is the name (up to 19 chars, underscores for spaces). */
 
+/* GUI config files live in /desktop on the FAT disk when one is mounted,
+   otherwise in RAMFS. Both paths create /desktop first if it is missing. */
+static int gui_cfg_write(const char *path, const unsigned char *data, unsigned long len)
+{
+	if (fat_mode_active())
+	{
+		char resolved[128];
+		if (fat_resolve_path("/desktop", resolved, sizeof(resolved)) == 0)
+			fat32_mkdir_path(resolved);
+		if (fat_resolve_path(path, resolved, sizeof(resolved)) != 0) return -1;
+		return fat32_write_file_path(resolved, data, len);
+	}
+	fs_mkdir("/desktop");
+	return fs_write_file(path, data, len);
+}
+
+static int gui_cfg_read(const char *path, unsigned char *out, unsigned long cap, unsigned long *out_size)
+{
+	if (fat_mode_active())
+	{
+		char resolved[128];
+		if (fat_resolve_path(path, resolved, sizeof(resolved)) != 0) return -1;
+		return fat32_read_file_path(resolved, out, cap, out_size);
+	}
+	return fs_read_file(path, out, cap, out_size);
+}
+
+static void gui_save_theme_index(int idx)
+{
+	char tbuf[12];
+	int tp = 0;
+	if (idx < 0) idx = 0;
+	if (idx == 0) tbuf[tp++] = '0';
+	else
+	{
+		char tmp[12];
+		int tn = 0;
+		while (idx > 0) { tmp[tn++] = (char)('0' + (idx % 10)); idx /= 10; }
+		while (tn > 0) tbuf[tp++] = tmp[--tn];
+	}
+	tbuf[tp] = 0;
+	gui_cfg_write("/desktop/gui_theme.cfg", (const unsigned char *)tbuf, (unsigned long)tp);
+}
+
 static void gui_save_custom_themes(void)
 {
 	static char tbuf[1024];
@@ -12392,14 +12429,7 @@ static void gui_save_custom_themes(void)
 	}
 	if (len > 0)
 	{
-		if (fat_mode_active())
-		{
-			char resolved[128];
-			if (fat_resolve_path("/desktop/themes.cfg", resolved, sizeof(resolved)) == 0)
-				fat32_write_file_path(resolved, (const unsigned char *)tbuf, len);
-		}
-		else
-			fs_write_file("/desktop/themes.cfg", (const unsigned char *)tbuf, len);
+		gui_cfg_write("/desktop/themes.cfg", (const unsigned char *)tbuf, (unsigned long)len);
 	}
 }
 
@@ -12424,16 +12454,7 @@ static void gui_load_custom_themes(void)
 	static unsigned char fbuf[1024];
 	unsigned long fsize = 0;
 	int ok = 0;
-	if (fat_mode_active())
-	{
-		char resolved[128];
-		if (fat_resolve_path("/desktop/themes.cfg", resolved, sizeof(resolved)) == 0)
-			if (fat32_read_file_path(resolved, fbuf, sizeof(fbuf) - 1, &fsize) == 0) ok = 1;
-	}
-	else
-	{
-		if (fs_read_file("/desktop/themes.cfg", fbuf, sizeof(fbuf) - 1, &fsize) == 0) ok = 1;
-	}
+	if (gui_cfg_read("/desktop/themes.cfg", fbuf, sizeof(fbuf) - 1, &fsize) == 0) ok = 1;
 	if (!ok || fsize == 0) return;
 	fbuf[fsize] = 0;
 	/* Parse lines */
@@ -13577,14 +13598,7 @@ static void gui_event_loop(void)
 					{
 						gui_current_theme = thi;
 						/* Persist theme selection */
-						{
-							char tbuf[8];
-							int tv = thi, tp = 0;
-							if (tv == 0) { tbuf[tp++] = '0'; }
-							else { char tmp[8]; int tn = 0; while (tv > 0) { tmp[tn++] = '0' + (tv % 10); tv /= 10; } while (tn > 0) tbuf[tp++] = tmp[--tn]; }
-							tbuf[tp] = 0;
-							fs_write_text("/desktop/gui_theme.cfg", tbuf);
-						}
+						gui_save_theme_index(thi);
 						gui_start_menu_open = 0;
 						gui_theme_menu_open = 0;
 						need_redraw = 1;
@@ -14368,13 +14382,7 @@ static void gui_event_loop(void)
 									{
 										gui_current_theme = gti;
 										/* Persist */
-										{
-											char tbuf[8]; int tv = gti, tp = 0;
-											if (tv == 0) { tbuf[tp++] = '0'; }
-											else { char tmp[8]; int tn = 0; while (tv > 0) { tmp[tn++] = '0' + (tv % 10); tv /= 10; } while (tn > 0) tbuf[tp++] = tmp[--tn]; }
-											tbuf[tp] = 0;
-											fs_write_text("/desktop/gui_theme.cfg", tbuf);
-										}
+										gui_save_theme_index(gti);
 										gui_win_write_line(gui_focused, "GUI theme changed.");
 										found = 1;
 										break;
@@ -14499,10 +14507,12 @@ static void cmd_gui(const char *args)
 
 	/* Load persisted theme selection */
 	{
-		const char *tdata = 0;
-		if (fs_read_text("/desktop/gui_theme.cfg", &tdata) == 0 && tdata)
+		static unsigned char tdata[16];
+		unsigned long tsize = 0;
+		if (gui_cfg_read("/desktop/gui_theme.cfg", tdata, sizeof(tdata) - 1, &tsize) == 0)
 		{
 			int ti = 0, i2;
+			tdata[tsize] = 0;
 			for (i2 = 0; tdata[i2] >= '0' && tdata[i2] <= '9'; i2++)
 				ti = ti * 10 + (tdata[i2] - '0');
 			if (ti >= 0 && ti < GUI_THEME_COUNT)
