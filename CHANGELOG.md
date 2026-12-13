@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Framebuffer flashing: drawing now goes to a back buffer in RAM and reaches the screen in one copy per GUI frame, so the desktop no longer shows half-drawn windows. Text-mode scrolling moves pixels instead of redrawing every cell.
+- Text console output (theme, display, clear and similar commands) no longer paints over the GUI desktop.
+- GUI terminal: `color text` and `theme` recolour the window straight away, and command output keeps its colours (for example `color preview`).
+- Paint: strokes stay joined when the mouse leaves and re-enters the canvas, strokes and fills stay inside the visible canvas, flood fill can no longer stop early on complex shapes, and Line/Rect show a live preview while dragging. Brush strokes redraw only the Paint window.
+- Panic screens: the reboot/power-off text is always shown, even when the fault happens inside the GUI or a pipe. F11/F12 work as before; R and P also work for consoles (such as noVNC in a browser) that keep F11/F12 for themselves. Mouse bytes are ignored so they cannot trigger a reboot.
+- GUI theme submenu no longer runs off the bottom of the screen, and the Start menu hover highlight follows the mouse.
+
 ## 0.0.8 - 2026-04-03
 
 ### Added

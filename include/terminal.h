@@ -6,6 +6,9 @@ void terminal_poll(void);
 void terminal_enqueue_scancode(unsigned char scancode);
 void terminal_write(const char *str);
 void terminal_write_line(const char *str);
+/* Called first thing by the panic handlers: stops output capture (pipes,
+   GUI terminals) and drawing suppression so panic text is always shown. */
+void terminal_panic_prepare(void);
 void terminal_write_hex64(unsigned long v);
 void terminal_write_hex8(unsigned char v);
 int terminal_read_line(char *out, unsigned long out_size);

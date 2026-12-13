@@ -566,13 +566,63 @@ static void panic_reboot_now(void)
 	unsigned long i;
 	for (i = 0; i < 500000UL; i++) arch_io_wait();
 	arch_outb(0xCF9, 0x06); /* ACPI/PCH reset */
+	for (i = 0; i < 100000UL; i++) arch_io_wait();
 	arch_outb(0x64, 0xFE);  /* 8042 fallback  */
+	for (i = 0; i < 100000UL; i++) arch_io_wait();
+	/* Last resort: triple fault with an empty IDT. */
+	{
+		struct { unsigned short limit; unsigned long base; } __attribute__((packed)) null_idt = { 0, 0 };
+		__asm__ volatile("lidt %0; int3" : : "m"(null_idt));
+	}
 }
 
 static void panic_poweroff_now(void)
 {
-	arch_outw(QEMU_POWER_PORT, QEMU_POWER_OFF);
+	arch_outw(QEMU_POWER_PORT, QEMU_POWER_OFF); /* QEMU (i440fx/q35 ACPI) */
+	arch_outw(0xB004, 0x2000);                  /* Bochs / older QEMU    */
+	arch_outw(0x4004, 0x3400);                  /* VirtualBox            */
+	terminal_write("Power off is not supported here; system halted.\n");
 	for (;;) arch_halt();
+}
+
+/* Keys accepted on the panic screens. F11/F12 are the documented ones;
+   R and P also work because a browser console (noVNC, Proxmox) usually
+   keeps F11 (full screen) and F12 (dev tools) for itself. */
+#define PANIC_SC_F11 0x57
+#define PANIC_SC_F12 0x58
+#define PANIC_SC_R   0x13
+#define PANIC_SC_P   0x19
+
+/* Poll the PS/2 controller with interrupts off. Returns only when the
+   user presses Enter/Esc and allow_return is set. */
+static void panic_wait_for_keys(int allow_return)
+{
+	arch_disable_interrupts();
+	for (;;)
+	{
+		unsigned char status = arch_inb(0x64);
+		if ((status & 0x01) != 0)
+		{
+			unsigned char sc = arch_inb(0x60);
+			/* Bit 5 set: this byte came from the mouse, not the keyboard. */
+			if ((status & 0x20) == 0)
+			{
+				if (sc == PANIC_SC_F11 || sc == PANIC_SC_R)
+				{
+					terminal_write("Rebooting...\n");
+					panic_reboot_now();
+				}
+				if (sc == PANIC_SC_F12 || sc == PANIC_SC_P)
+				{
+					terminal_write("Powering down...\n");
+					panic_poweroff_now();
+				}
+				if (allow_return && (sc == 0x1C || sc == 0x01)) /* Enter or Esc */
+					return;
+			}
+		}
+		arch_io_wait();
+	}
 }
 
 void double_fault_handler(struct exception_frame *frame)
@@ -583,6 +633,7 @@ void double_fault_handler(struct exception_frame *frame)
 	/* Log double fault to serial */
 	serial_write("[PANIC] Double Fault - CPU exception handler recovery\n");
 
+	terminal_panic_prepare();
 	screen_set_color(0x4F); /* bright white text on red background */
 	screen_clear();
 
@@ -608,28 +659,9 @@ void double_fault_handler(struct exception_frame *frame)
 	write_reg("  RBP: ", frame->rbp);
 	terminal_write("====================================\n");
 	terminal_write("System halted.\n");
-	terminal_write("Press F11 to reboot or F12 to power down.\n");
+	terminal_write("Press F11 (or R) to reboot, F12 (or P) to power down.\n");
 
-	arch_disable_interrupts();
-	for (;;)
-	{
-		/* Poll keyboard directly because IRQ delivery is disabled in panic state. */
-		if ((arch_inb(0x64) & 0x01) != 0)
-		{
-			unsigned char sc = arch_inb(0x60);
-			if (sc == 0x57)
-			{
-				terminal_write("Rebooting...\n");
-				panic_reboot_now();
-			}
-			if (sc == 0x58)
-			{
-				terminal_write("Powering down...\n");
-				panic_poweroff_now();
-			}
-		}
-		arch_io_wait();
-	}
+	panic_wait_for_keys(0);
 }
 
 /*
@@ -808,6 +840,7 @@ void exception_handler(struct exception_frame *frame)
 	serial_write(exception_names[vec < 32 ? vec : 0]);
 	serial_write("\n");
 
+	terminal_panic_prepare();
 	screen_set_color(0x4F); /* bright white text on red background */
 	screen_clear();
 
@@ -878,58 +911,18 @@ void exception_handler(struct exception_frame *frame)
 	terminal_write("====================================\n");
 	if (is_user) {
 		terminal_write("User program terminated by exception.\n");
-		terminal_write("Press F11 to reboot, F12 to power down, or Enter to return.\n");
+		terminal_write("F11 (or R) reboots, F12 (or P) powers down, Enter returns.\n");
 		terminal_write("====================================\n");
-		arch_disable_interrupts();
-		for (;;)
-		{
-			if ((arch_inb(0x64) & 0x01) != 0)
-			{
-				unsigned char sc = arch_inb(0x60);
-				if (sc == 0x57)
-				{
-					terminal_write("Rebooting...\n");
-					panic_reboot_now();
-				}
-				if (sc == 0x58)
-				{
-					terminal_write("Powering down...\n");
-					panic_poweroff_now();
-				}
-				if (sc == 0x1C || sc == 0x01) /* Enter or Esc */
-				{
-					arch_enable_interrupts();
-					task_user_fault_exit();
-					/* task_user_fault_exit() does not return */
-				}
-			}
-			arch_io_wait();
-		}
+		panic_wait_for_keys(1);
+		arch_enable_interrupts();
+		task_user_fault_exit();
+		/* task_user_fault_exit() does not return */
 	}
 
 	terminal_write("System halted.\n");
-	terminal_write("Press F11 to reboot or F12 to power down.\n");
+	terminal_write("Press F11 (or R) to reboot, F12 (or P) to power down.\n");
 
-	arch_disable_interrupts();
-	for (;;)
-	{
-		/* Poll keyboard directly because IRQ delivery is disabled in panic state. */
-		if ((arch_inb(0x64) & 0x01) != 0)
-		{
-			unsigned char sc = arch_inb(0x60);
-			if (sc == 0x57)
-			{
-				terminal_write("Rebooting...\n");
-				panic_reboot_now();
-			}
-			if (sc == 0x58)
-			{
-				terminal_write("Powering down...\n");
-				panic_poweroff_now();
-			}
-		}
-		arch_io_wait();
-	}
+	panic_wait_for_keys(0);
 }
 
 void isr_default_handler(void)

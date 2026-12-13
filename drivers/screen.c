@@ -1,6 +1,7 @@
 #include "screen.h"
 #include "arch.h"
 #include "framebuffer.h"
+#include "memory.h"
 
 static volatile unsigned short *const VGA = (unsigned short *)0xB8000;
 static volatile unsigned char *const VGA_FONT = (unsigned char *)0xA0000;
@@ -194,11 +195,138 @@ static void vga_set_scanline_height(unsigned char max_scanline)
 	vga_crtc_write(0x09, max_scanline);
 }
 
-static void fb_plot(unsigned int x, unsigned int y, unsigned int rgb)
+/* ------------------------------------------------------------------ */
+/* Framebuffer back buffer                                             */
+/*                                                                     */
+/* All drawing goes into a RAM shadow copy of the screen first. Outside */
+/* a frame, each primitive copies its own rectangle to video memory as  */
+/* soon as it is drawn. Inside a frame (screen_fb_begin_frame / _end),  */
+/* only a dirty rectangle is tracked and the whole update reaches video */
+/* memory in one copy at the end, so the screen never shows a half-drawn */
+/* frame (no desktop-then-windows flash). Reads come from the shadow,   */
+/* which is also much faster than reading video memory.                */
+/* If the shadow cannot be allocated, drawing falls back to writing     */
+/* video memory directly, as before.                                   */
+/* ------------------------------------------------------------------ */
+static unsigned int *fb_shadow = (void *)0;
+static unsigned long fb_shadow_phys = 0;
+static unsigned long fb_shadow_pages = 0;
+static int fb_batch_depth = 0;
+static int fb_dirty = 0;
+static unsigned int fb_dirty_x0 = 0, fb_dirty_y0 = 0, fb_dirty_x1 = 0, fb_dirty_y1 = 0;
+static int fb_text_suppressed = 0;
+
+static void fb_shadow_ensure(void)
+{
+	unsigned long need_bytes = (unsigned long)fb_w * (unsigned long)fb_h * 4UL;
+	unsigned long need_pages = (need_bytes + 4095UL) / 4096UL;
+	unsigned long phys;
+	unsigned long i;
+
+	if (need_pages == 0) return;
+	if (fb_shadow != (void *)0 && need_pages <= fb_shadow_pages) return;
+	if (fb_shadow != (void *)0)
+	{
+		phys_free_pages(fb_shadow_phys, fb_shadow_pages);
+		fb_shadow = (void *)0;
+		fb_shadow_phys = 0;
+		fb_shadow_pages = 0;
+	}
+	phys = phys_alloc_pages(need_pages);
+	if (phys == 0) return; /* stay in direct mode */
+	/* Physical memory below 4 GiB is identity mapped by the boot code. */
+	fb_shadow_phys = phys;
+	fb_shadow_pages = need_pages;
+	fb_shadow = (unsigned int *)phys;
+	for (i = 0; i < (unsigned long)fb_w * (unsigned long)fb_h; i++) fb_shadow[i] = 0;
+}
+
+/* Copy a rectangle of the shadow to video memory (already clipped). */
+static void fb_hw_flush_rect(unsigned int x, unsigned int y, unsigned int w, unsigned int h)
+{
+	unsigned int row;
+	if (fb_shadow == (void *)0 || fb_base == (void *)0) return;
+	if (x >= fb_w || y >= fb_h || w == 0 || h == 0) return;
+	if (w > fb_w - x) w = fb_w - x;
+	if (h > fb_h - y) h = fb_h - y;
+	for (row = y; row < y + h; row++)
+	{
+		const unsigned int *src = fb_shadow + (unsigned long)row * fb_w + x;
+		volatile unsigned char *line = fb_base + (unsigned long)row * fb_pitch;
+		if (fb_bpp == 32)
+		{
+			void *dst = (void *)(line + (unsigned long)x * 4UL);
+			const void *s = (const void *)src;
+			unsigned long n = w;
+			__asm__ volatile("rep movsl" : "+D"(dst), "+S"(s), "+c"(n) : : "memory");
+		}
+		else if (fb_bpp == 24)
+		{
+			volatile unsigned char *p = line + (unsigned long)x * 3UL;
+			unsigned int i;
+			for (i = 0; i < w; i++)
+			{
+				unsigned int rgb = src[i];
+				p[0] = (unsigned char)(rgb & 0xFF);
+				p[1] = (unsigned char)((rgb >> 8) & 0xFF);
+				p[2] = (unsigned char)((rgb >> 16) & 0xFF);
+				p += 3;
+			}
+		}
+	}
+}
+
+/* Record that a rectangle of the shadow changed. */
+static void fb_touch(unsigned int x, unsigned int y, unsigned int w, unsigned int h)
+{
+	unsigned int x1, y1;
+	if (fb_shadow == (void *)0) return; /* direct mode: already on screen */
+	if (x >= fb_w || y >= fb_h || w == 0 || h == 0) return;
+	x1 = (w > fb_w - x) ? fb_w : x + w;
+	y1 = (h > fb_h - y) ? fb_h : y + h;
+	if (fb_batch_depth == 0)
+	{
+		fb_hw_flush_rect(x, y, x1 - x, y1 - y);
+		return;
+	}
+	if (!fb_dirty)
+	{
+		fb_dirty = 1;
+		fb_dirty_x0 = x; fb_dirty_y0 = y; fb_dirty_x1 = x1; fb_dirty_y1 = y1;
+		return;
+	}
+	if (x < fb_dirty_x0) fb_dirty_x0 = x;
+	if (y < fb_dirty_y0) fb_dirty_y0 = y;
+	if (x1 > fb_dirty_x1) fb_dirty_x1 = x1;
+	if (y1 > fb_dirty_y1) fb_dirty_y1 = y1;
+}
+
+static void fb_batch_begin(void)
+{
+	fb_batch_depth++;
+}
+
+static void fb_batch_end(void)
+{
+	if (fb_batch_depth > 0) fb_batch_depth--;
+	if (fb_batch_depth == 0 && fb_dirty)
+	{
+		fb_dirty = 0;
+		fb_hw_flush_rect(fb_dirty_x0, fb_dirty_y0, fb_dirty_x1 - fb_dirty_x0, fb_dirty_y1 - fb_dirty_y0);
+	}
+}
+
+/* Store one pixel without dirty tracking (callers touch the rectangle). */
+static void fb_px(unsigned int x, unsigned int y, unsigned int rgb)
 {
 	volatile unsigned char *p;
 	if (fb_base == (void *)0 || x >= fb_w || y >= fb_h) return;
-	p = fb_base + y * fb_pitch;
+	if (fb_shadow != (void *)0)
+	{
+		fb_shadow[(unsigned long)y * fb_w + x] = rgb;
+		return;
+	}
+	p = fb_base + (unsigned long)y * fb_pitch;
 	if (fb_bpp == 32)
 	{
 		((volatile unsigned int *)p)[x] = rgb;
@@ -212,13 +340,33 @@ static void fb_plot(unsigned int x, unsigned int y, unsigned int rgb)
 	}
 }
 
+static void fb_plot(unsigned int x, unsigned int y, unsigned int rgb)
+{
+	if (fb_base == (void *)0 || x >= fb_w || y >= fb_h) return;
+	fb_px(x, y, rgb);
+	fb_touch(x, y, 1, 1);
+}
+
 static void fb_fill_rect(unsigned int x, unsigned int y, unsigned int w, unsigned int h, unsigned int rgb)
 {
 	unsigned int yy;
 	unsigned int xx;
+	if (fb_base == (void *)0 || x >= fb_w || y >= fb_h || w == 0 || h == 0) return;
+	if (w > fb_w - x) w = fb_w - x;
+	if (h > fb_h - y) h = fb_h - y;
+	if (fb_shadow != (void *)0)
+	{
+		for (yy = y; yy < y + h; yy++)
+		{
+			unsigned int *row = fb_shadow + (unsigned long)yy * fb_w + x;
+			for (xx = 0; xx < w; xx++) row[xx] = rgb;
+		}
+		fb_touch(x, y, w, h);
+		return;
+	}
 	for (yy = 0; yy < h; yy++)
 	{
-		for (xx = 0; xx < w; xx++) fb_plot(x + xx, y + yy, rgb);
+		for (xx = 0; xx < w; xx++) fb_px(x + xx, y + yy, rgb);
 	}
 }
 
@@ -450,6 +598,7 @@ static void fb_draw_cursor_overlay(unsigned long offset)
 	unsigned char attr;
 
 	if (offset >= fb_cols * fb_rows) return;
+	if (fb_text_suppressed) return;
 	row = offset / fb_cols;
 	col = offset % fb_cols;
 	attr = fb_attrs[offset];
@@ -461,30 +610,31 @@ static void fb_draw_cursor_overlay(unsigned long offset)
 		{
 			for (gx = 0; gx < FB_FONT_W; gx++)
 			{
-				fb_plot((unsigned int)(col * FB_FONT_W + gx), (unsigned int)(row * fb_cell_h + gy), fg);
+				fb_px((unsigned int)(col * FB_FONT_W + gx), (unsigned int)(row * fb_cell_h + gy), fg);
 			}
 		}
-		return;
 	}
-	if (screen_cursor_style == SCREEN_CURSOR_BAR)
+	else if (screen_cursor_style == SCREEN_CURSOR_BAR)
 	{
 		for (gy = 0; gy < fb_cell_h; gy++)
 		{
 			for (gx = 0; gx < 2; gx++)
 			{
-				fb_plot((unsigned int)(col * FB_FONT_W + gx), (unsigned int)(row * fb_cell_h + gy), fg);
+				fb_px((unsigned int)(col * FB_FONT_W + gx), (unsigned int)(row * fb_cell_h + gy), fg);
 			}
 		}
-		return;
 	}
-
-	for (gy = fb_cell_h - 2; gy < fb_cell_h; gy++)
+	else
 	{
-		for (gx = 0; gx < FB_FONT_W; gx++)
+		for (gy = fb_cell_h - 2; gy < fb_cell_h; gy++)
 		{
-			fb_plot((unsigned int)(col * FB_FONT_W + gx), (unsigned int)(row * fb_cell_h + gy), fg);
+			for (gx = 0; gx < FB_FONT_W; gx++)
+			{
+				fb_px((unsigned int)(col * FB_FONT_W + gx), (unsigned int)(row * fb_cell_h + gy), fg);
+			}
 		}
 	}
+	fb_touch((unsigned int)(col * FB_FONT_W), (unsigned int)(row * fb_cell_h), FB_FONT_W, fb_cell_h);
 }
 
 static void fb_render_cell(unsigned long offset)
@@ -500,6 +650,7 @@ static void fb_render_cell(unsigned long offset)
 	unsigned char attr;
 
 	if (offset >= fb_cols * fb_rows) return;
+	if (fb_text_suppressed) return;
 	row = offset / fb_cols;
 	col = offset % fb_cols;
 	ch = (unsigned char)fb_chars[offset];
@@ -514,16 +665,20 @@ static void fb_render_cell(unsigned long offset)
 		for (gx = 0; gx < FB_FONT_W; gx++)
 		{
 			unsigned int color = (bits & (0x80 >> gx)) ? fg : bg;
-			fb_plot((unsigned int)(col * FB_FONT_W + gx), (unsigned int)(row * fb_cell_h + gy), color);
+			fb_px((unsigned int)(col * FB_FONT_W + gx), (unsigned int)(row * fb_cell_h + gy), color);
 		}
 	}
+	fb_touch((unsigned int)(col * FB_FONT_W), (unsigned int)(row * fb_cell_h), FB_FONT_W, fb_cell_h);
 }
 
 static void fb_redraw_all(void)
 {
 	unsigned long i;
+	if (fb_text_suppressed) return;
+	fb_batch_begin();
 	for (i = 0; i < fb_cols * fb_rows; i++) fb_render_cell(i);
 	if (fb_cursor_offset < fb_cols * fb_rows) fb_draw_cursor_overlay(fb_cursor_offset);
+	fb_batch_end();
 }
 
 static void fb_clear_shadow(void)
@@ -537,6 +692,7 @@ static void fb_clear_shadow(void)
 		fb_styles[i] = 0;
 	}
 	fb_cursor_offset = 0xFFFFFFFFU;
+	if (fb_text_suppressed) return;
 	if (fb_cols > 0 && fb_rows > 0) fb_fill_rect(0, 0, fb_w, fb_h, vga_palette_rgb[(screen_color >> 4) & 0x0F]);
 }
 
@@ -544,7 +700,14 @@ static void fb_scroll(void)
 {
 	unsigned long row;
 	unsigned long col;
+	int fast = (fb_shadow != (void *)0 && !fb_text_suppressed && fb_rows > 1);
 	if (screen_row < fb_rows) return;
+	if (fast)
+	{
+		/* Take the cursor off the pixels before they move up a row. */
+		fb_batch_begin();
+		if (fb_cursor_offset < fb_cols * fb_rows) fb_render_cell(fb_cursor_offset);
+	}
 	for (row = 1; row < fb_rows; row++)
 	{
 		for (col = 0; col < fb_cols; col++)
@@ -564,7 +727,31 @@ static void fb_scroll(void)
 		fb_styles[last] = 0;
 	}
 	screen_row = fb_rows - 1;
-	fb_redraw_all();
+	if (!fast)
+	{
+		fb_redraw_all();
+		return;
+	}
+	{
+		/* Move the text area's pixels up one cell row in the shadow, then
+		   draw only the new bottom row; one copy to video memory. */
+		unsigned long text_w = fb_cols * FB_FONT_W;
+		unsigned long text_h = fb_rows * fb_cell_h;
+		unsigned long y;
+		if (text_w > fb_w) text_w = fb_w;
+		if (text_h > fb_h) text_h = fb_h;
+		for (y = fb_cell_h; y < text_h; y++)
+		{
+			unsigned int *dst = fb_shadow + (y - fb_cell_h) * fb_w;
+			const unsigned int *src = fb_shadow + y * fb_w;
+			unsigned long x;
+			for (x = 0; x < text_w; x++) dst[x] = src[x];
+		}
+		for (col = 0; col < fb_cols; col++) fb_render_cell((fb_rows - 1) * fb_cols + col);
+		if (fb_cursor_offset < fb_cols * fb_rows) fb_draw_cursor_overlay(fb_cursor_offset);
+		fb_touch(0, 0, (unsigned int)text_w, (unsigned int)text_h);
+		fb_batch_end();
+	}
 }
 
 static void screen_scroll(void)
@@ -591,12 +778,14 @@ void screen_clear(void)
 	unsigned long x;
 	if (backend == SCREEN_BACKEND_FB)
 	{
+		fb_batch_begin();
 		fb_clear_shadow();
 		screen_row = 0;
 		screen_col = 0;
 		fb_cursor_offset = 0;
 		fb_render_cell(0);
 		fb_draw_cursor_overlay(0);
+		fb_batch_end();
 		return;
 	}
 	for (y = 0; y < vga_height; y++)
@@ -690,6 +879,7 @@ void screen_set_hw_cursor(unsigned short offset)
 	if (backend == SCREEN_BACKEND_FB)
 	{
 		unsigned long total = fb_cols * fb_rows;
+		fb_batch_begin();
 		if (fb_cursor_offset < total) fb_render_cell(fb_cursor_offset);
 		fb_cursor_offset = offset;
 		if (fb_cursor_offset < total)
@@ -697,6 +887,7 @@ void screen_set_hw_cursor(unsigned short offset)
 			fb_render_cell(fb_cursor_offset);
 			fb_draw_cursor_overlay(fb_cursor_offset);
 		}
+		fb_batch_end();
 		return;
 	}
 	arch_outb(0x3D4, 0x0F);
@@ -719,8 +910,10 @@ void screen_write_cell_at(unsigned short offset, char c, unsigned char color, un
 		fb_chars[offset] = c;
 		fb_attrs[offset] = color;
 		fb_styles[offset] = style;
+		fb_batch_begin();
 		fb_render_cell(offset);
 		if (offset == fb_cursor_offset) fb_draw_cursor_overlay(offset);
+		fb_batch_end();
 		return;
 	}
 	VGA[offset] = ((unsigned short)color << 8) | (unsigned char)c;
@@ -809,6 +1002,7 @@ int screen_set_framebuffer_text_mode(void)
 	if (fb_cols > FB_MAX_COLS) fb_cols = FB_MAX_COLS;
 	if (fb_rows > FB_MAX_ROWS) fb_rows = FB_MAX_ROWS;
 
+	fb_shadow_ensure();
 	backend = SCREEN_BACKEND_FB;
 	vga_hide_cursor();
 	screen_clear();
@@ -915,6 +1109,7 @@ unsigned int screen_fb_read_pixel(unsigned int x, unsigned int y)
 {
 	volatile unsigned char *p;
 	if (fb_base == (void *)0 || x >= fb_w || y >= fb_h) return 0;
+	if (fb_shadow != (void *)0) return fb_shadow[(unsigned long)y * fb_w + x];
 	p = fb_base + y * fb_pitch;
 	if (fb_bpp == 32)
 		return ((volatile unsigned int *)p)[x];
@@ -942,9 +1137,10 @@ void screen_fb_draw_char(unsigned int px, unsigned int py, char ch, unsigned int
 		for (gx = 0; gx < FB_FONT_W; gx++)
 		{
 			unsigned int color = (bits & (0x80 >> gx)) ? fg : bg;
-			fb_plot(px + (unsigned int)gx, py + (unsigned int)gy, color);
+			fb_px(px + (unsigned int)gx, py + (unsigned int)gy, color);
 		}
 	}
+	fb_touch(px, py, FB_FONT_W, fb_cell_h);
 }
 
 void screen_fb_draw_string(unsigned int px, unsigned int py, const char *s, unsigned int fg, unsigned int bg)
@@ -959,6 +1155,58 @@ void screen_fb_draw_string(unsigned int px, unsigned int py, const char *s, unsi
 
 unsigned int screen_fb_font_w(void) { return FB_FONT_W; }
 unsigned int screen_fb_cell_h(void) { return fb_cell_h; }
+
+void screen_fb_begin_frame(void)
+{
+	fb_batch_begin();
+}
+
+void screen_fb_end_frame(void)
+{
+	fb_batch_end();
+}
+
+void screen_fb_blit(unsigned int x, unsigned int y, unsigned int w, unsigned int h,
+	const unsigned int *src, unsigned int src_stride)
+{
+	unsigned int row, col;
+	if (fb_base == (void *)0 || src == (void *)0 || x >= fb_w || y >= fb_h || w == 0 || h == 0) return;
+	if (w > fb_w - x) w = fb_w - x;
+	if (h > fb_h - y) h = fb_h - y;
+	for (row = 0; row < h; row++)
+	{
+		const unsigned int *s = src + (unsigned long)row * src_stride;
+		if (fb_shadow != (void *)0)
+		{
+			unsigned int *d = fb_shadow + (unsigned long)(y + row) * fb_w + x;
+			for (col = 0; col < w; col++) d[col] = s[col];
+		}
+		else
+		{
+			for (col = 0; col < w; col++) fb_px(x + col, y + row, s[col]);
+		}
+	}
+	fb_touch(x, y, w, h);
+}
+
+void screen_fb_set_text_suppressed(int on)
+{
+	fb_text_suppressed = on ? 1 : 0;
+}
+
+void screen_fb_redraw_text(void)
+{
+	if (backend == SCREEN_BACKEND_FB) fb_redraw_all();
+}
+
+void screen_panic_reset(void)
+{
+	/* A fault can land in the middle of a GUI frame: drop the batch so
+	   the panic text reaches the screen, and let text draw again. */
+	fb_text_suppressed = 0;
+	fb_batch_depth = 0;
+	fb_dirty = 0;
+}
 
 void screen_fb_set_text_area(unsigned int ox, unsigned int oy, unsigned int cols, unsigned int rows)
 {
