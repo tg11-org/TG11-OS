@@ -1038,7 +1038,9 @@ static const struct manual_entry manual_entries[] = {
 	{"strings", "extract printable strings", "strings [-n <len>] <file>", "Finds and prints sequences of printable characters (min 4 by default) in a file. Useful for inspecting binary files.", "strings /kernel.elf\nstrings -n 8 data.bin", "xxd hexdump", "binary printable text extract"},
 	{"rmdir", "remove empty directory", "rmdir <directory>", "Removes an empty directory. Fails if the directory contains any files or subdirectories.", "rmdir /mydir\nrmdir /tmp/empty", "mkdir rm", "directory remove delete empty folder"},
 	{"time", "time a command", "time <command>", "Measures how long a command takes to execute and displays elapsed wall-clock time.", "time ls\ntime sort -n data.txt", "watch ticks", "benchmark duration elapsed measure performance"},
-	{"gui", "start desktop GUI", "gui", "Launches a graphical desktop environment with a terminal window. Requires framebuffer mode. Use 'display fb' first if in text mode. Esc exits back to text mode.", "gui", "display", "desktop window mouse graphical interface"}
+	{"gui", "start desktop GUI", "gui", "Launches a graphical desktop environment with a terminal window. Requires framebuffer mode. Use 'display fb' first if in text mode. Esc exits back to text mode.", "gui", "display", "desktop window mouse graphical interface"},
+	{"beep", "play a beep tone", "beep [freq] [duration_ms]", "Plays a PC speaker beep at the given frequency (default 800 Hz) for the given duration (default 200 ms).", "beep\nbeep 440 500\nbeep 1000 100", "play", "audio sound tone speaker"},
+	{"play", "play a sequence of notes", "play <notes>", "Plays a sequence of musical notes on the PC speaker. Each note: letter[#][octave][/duration_ms]. Use R for rests. Ctrl+C to cancel.", "play C4 D4 E4 F4 G4 A4 B4 C5\nplay C4/500 E4/500 G4/500 C5/1000\nplay C#4 E4 G#4", "beep", "audio music speaker tone melody"}
 };
 
 static char ascii_lower(char c)
@@ -2745,6 +2747,30 @@ static void ensure_theme_files(void)
 			"color preview prompt\n"
 			"echo --- End ---\n");
 	}
+	if (fs_read_text("/scripts/hexrain.bas", &existing) != 0)
+	{
+		fs_write_text("/scripts/hexrain.bas",
+			"5 REM === HEX RAIN / Matrix-style hex cascade ===\n"
+			"10 CLS\n"
+			"20 FOR R = 1 TO 500\n"
+			"30 FOR C = 1 TO 40\n"
+			"40 PRINT MID$(\"0123456789ABCDEF\", RND(16) + 1, 1); \" \";\n"
+			"50 NEXT C\n"
+			"60 PRINT\n"
+			"70 NEXT R\n"
+			"80 PRINT \"=== HEX RAIN COMPLETE ===\"\n"
+			"90 END\n");
+	}
+	if (fs_read_text("/scripts/hexrain.sh", &existing) != 0)
+	{
+		fs_write_text("/scripts/hexrain.sh",
+			"# HEX RAIN - Matrix-style hex cascade\n"
+			"color text 0x0A\n"
+			"clear\n"
+			"echo == HEX RAIN ==\n"
+			"basic /scripts/hexrain.bas\n"
+			"color text 0x0F\n");
+	}
 
 	{
 		const char *current;
@@ -4424,7 +4450,7 @@ static const char * const cmd_list[] = {
 	"true", "false", "test", "which", "type", "basename", "yes", "nl", "factor", "du", "xargs",
 	"less", "more", "tac", "expr",
 	"watch", "paste", "column", "strings", "rmdir", "time",
-	"gui",
+	"gui", "beep", "play",
 	(void *)0
 };
 
@@ -5525,6 +5551,163 @@ static void cmd_wait(const char *args)
 			return;
 		}
 		task_yield();
+	}
+}
+
+/* ---- PC Speaker / Audio Driver ---- */
+
+static void speaker_play_tone(unsigned int freq_hz)
+{
+	unsigned int div;
+	unsigned char tmp;
+	if (freq_hz == 0) return;
+	div = 1193180 / freq_hz;
+	/* Set PIT channel 2, mode 3, lo/hi byte */
+	arch_outb(0x43, 0xB6);
+	arch_outb(0x42, (unsigned char)(div & 0xFF));
+	arch_outb(0x42, (unsigned char)((div >> 8) & 0xFF));
+	/* Enable speaker gate (bits 0 and 1 of port 0x61) */
+	tmp = arch_inb(0x61);
+	if ((tmp & 3) != 3)
+		arch_outb(0x61, tmp | 3);
+}
+
+static void speaker_stop(void)
+{
+	unsigned char tmp = arch_inb(0x61);
+	arch_outb(0x61, tmp & 0xFC);
+}
+
+static void speaker_beep(unsigned int freq_hz, unsigned int duration_ms)
+{
+	unsigned long deadline;
+	speaker_play_tone(freq_hz);
+	deadline = timer_ticks() + (unsigned long)duration_ms / 10;
+	if (deadline == timer_ticks()) deadline++;
+	while (timer_ticks() < deadline)
+		task_yield();
+	speaker_stop();
+}
+
+/* Waits duration_ms while watching for Ctrl+C. Returns 1 if a cancel was
+   requested (the request is left pending for the caller to take). */
+static int speaker_wait_cancelable(unsigned int duration_ms)
+{
+	unsigned long deadline = timer_ticks() + (unsigned long)duration_ms / 10;
+	if (deadline == timer_ticks()) deadline++;
+	while (timer_ticks() < deadline)
+	{
+		terminal_poll_control_hotkeys();
+		if (terminal_cancel_requested) return 1;
+		task_yield();
+	}
+	return 0;
+}
+
+/* Note name to frequency lookup for play command */
+static unsigned int note_to_freq(char note, int sharp, int octave)
+{
+	/* Base frequencies for octave 4: C4=262, D4=294, E4=330, F4=349, G4=392, A4=440, B4=494 */
+	static const unsigned int base[] = { 262, 294, 330, 349, 392, 440, 494 };
+	int idx;
+	unsigned int f;
+	int shift;
+	if (note >= 'a' && note <= 'g') note -= 32; /* to uppercase */
+	if (note < 'A' || note > 'G') return 0;
+	idx = (note == 'C') ? 0 : (note == 'D') ? 1 : (note == 'E') ? 2 :
+	      (note == 'F') ? 3 : (note == 'G') ? 4 : (note == 'A') ? 5 : 6;
+	f = base[idx];
+	if (sharp) f = f * 106 / 100; /* approximate sharp: multiply by ~2^(1/12) ≈ 1.06 */
+	shift = octave - 4;
+	while (shift > 0) { f *= 2; shift--; }
+	while (shift < 0) { f /= 2; shift++; }
+	return f;
+}
+
+static void cmd_beep(const char *args)
+{
+	char tok[16];
+	unsigned int freq = 800, dur = 200;
+	const char *p;
+	p = read_token(args, tok, sizeof(tok));
+	if (p && tok[0] != '\0')
+	{
+		unsigned int v = 0; int i;
+		for (i = 0; tok[i] >= '0' && tok[i] <= '9'; i++)
+			v = v * 10 + (tok[i] - '0');
+		if (v > 0) freq = v;
+		p = read_token(p, tok, sizeof(tok));
+		if (p && tok[0] != '\0')
+		{
+			v = 0;
+			for (i = 0; tok[i] >= '0' && tok[i] <= '9'; i++)
+				v = v * 10 + (tok[i] - '0');
+			if (v > 0) dur = v;
+		}
+	}
+	speaker_beep(freq, dur);
+}
+
+static void cmd_play(const char *args)
+{
+	/* play <notes> — e.g., "play C4 D4 E4 F4 G4 A4 B4 C5" or "play C#4 E4 G#4" */
+	/* Each note: letter [#] [octave] [/duration_ms] */
+	char tok[16];
+	const char *p = args;
+	if (p == (void *)0 || skip_spaces(p)[0] == '\0')
+	{
+		terminal_write_line("Usage: play <notes>  e.g. play C4 D4 E4 F4 G4 A4 B4 C5");
+		terminal_write_line("  Note format: <letter>[#][octave][/duration]");
+		terminal_write_line("  Example: play C4/500 E4/500 G4/500 C5/1000");
+		return;
+	}
+	p = skip_spaces(p);
+	while (p && *p != '\0')
+	{
+		char letter;
+		int sharp = 0, octave = 4;
+		unsigned int dur = 300, freq;
+		int ti = 0;
+		/* Read next note token */
+		while (*p == ' ') p++;
+		if (*p == '\0') break;
+		while (*p != ' ' && *p != '\0' && ti < 15)
+			tok[ti++] = *p++;
+		tok[ti] = 0;
+		if (tok[0] == '\0') break;
+		/* Parse note token */
+		letter = tok[0];
+		ti = 1;
+		if (tok[ti] == '#') { sharp = 1; ti++; }
+		if (tok[ti] >= '0' && tok[ti] <= '9') { octave = tok[ti] - '0'; ti++; }
+		if (tok[ti] == '/')
+		{
+			ti++;
+			dur = 0;
+			while (tok[ti] >= '0' && tok[ti] <= '9')
+				dur = dur * 10 + (tok[ti++] - '0');
+			if (dur == 0) dur = 300;
+		}
+		freq = note_to_freq(letter, sharp, octave);
+		if (freq > 0)
+		{
+			speaker_play_tone(freq);
+			speaker_wait_cancelable(dur);
+			speaker_stop();
+		}
+		else if (letter == 'R' || letter == 'r')
+		{
+			/* Rest */
+			speaker_wait_cancelable(dur);
+		}
+		/* Check for cancel */
+		terminal_poll_control_hotkeys();
+		if (terminal_take_cancel_request())
+		{
+			speaker_stop();
+			terminal_write_line("play: canceled");
+			return;
+		}
 	}
 }
 
@@ -11590,15 +11773,15 @@ static void gui_paint_buf_rect(int x0, int y0, int x1, int y1, int radius, unsig
 /* Flood fill in paint buffer (iterative scanline approach) */
 static void gui_paint_buf_flood(int sx, int sy, unsigned int fill_color)
 {
-	/* Scanline flood fill — much more efficient than per-pixel stack */
-	static int fill_stack[16384]; /* pairs of x,y — scanline seeds */
+	/* Scanline flood fill with proper span seeding */
+	static int fill_stack[16384]; /* pairs of x,y — one seed per span */
 	int sp = 0;
 	unsigned int target;
 	if (sx < 0 || sx >= GUI_PAINT_BUF_W || sy < 0 || sy >= GUI_PAINT_BUF_H) return;
 	target = gui_paint_buf_get(sx, sy);
 	if (target == fill_color) return;
 	fill_stack[sp++] = sx; fill_stack[sp++] = sy;
-	while (sp > 0 && sp < 16382)
+	while (sp > 0)
 	{
 		int cy = fill_stack[--sp];
 		int cx = fill_stack[--sp];
@@ -11615,13 +11798,27 @@ static void gui_paint_buf_flood(int sx, int sy, unsigned int fill_color)
 		/* Fill the scanline */
 		for (x = lx; x <= rx; x++)
 			gui_paint_buf_set(x, cy, fill_color);
-		/* Push seeds for row above and below */
-		for (x = lx; x <= rx; x++)
+		/* Push one seed per contiguous span on row above */
+		if (cy > 0)
 		{
-			if (cy > 0 && gui_paint_buf_get(x, cy - 1) == target && sp < 16382)
-			{ fill_stack[sp++] = x; fill_stack[sp++] = cy - 1; }
-			if (cy < GUI_PAINT_BUF_H - 1 && gui_paint_buf_get(x, cy + 1) == target && sp < 16382)
-			{ fill_stack[sp++] = x; fill_stack[sp++] = cy + 1; }
+			int in_span = 0;
+			for (x = lx; x <= rx; x++)
+			{
+				if (gui_paint_buf_get(x, cy - 1) == target) {
+					if (!in_span && sp < 16382) { fill_stack[sp++] = x; fill_stack[sp++] = cy - 1; in_span = 1; }
+				} else { in_span = 0; }
+			}
+		}
+		/* Push one seed per contiguous span on row below */
+		if (cy < GUI_PAINT_BUF_H - 1)
+		{
+			int in_span = 0;
+			for (x = lx; x <= rx; x++)
+			{
+				if (gui_paint_buf_get(x, cy + 1) == target) {
+					if (!in_span && sp < 16382) { fill_stack[sp++] = x; fill_stack[sp++] = cy + 1; in_span = 1; }
+				} else { in_span = 0; }
+			}
 		}
 	}
 }
@@ -12148,6 +12345,50 @@ static int gui_create_terminal_window(void)
 /* Theme file format: one theme per line, 20 hex fields separated by spaces.
    First field is the name (up to 19 chars, underscores for spaces). */
 
+/* GUI config files live in /desktop on the FAT disk when one is mounted,
+   otherwise in RAMFS. Both paths create /desktop first if it is missing. */
+static int gui_cfg_write(const char *path, const unsigned char *data, unsigned long len)
+{
+	if (fat_mode_active())
+	{
+		char resolved[128];
+		if (fat_resolve_path("/desktop", resolved, sizeof(resolved)) == 0)
+			fat32_mkdir_path(resolved);
+		if (fat_resolve_path(path, resolved, sizeof(resolved)) != 0) return -1;
+		return fat32_write_file_path(resolved, data, len);
+	}
+	fs_mkdir("/desktop");
+	return fs_write_file(path, data, len);
+}
+
+static int gui_cfg_read(const char *path, unsigned char *out, unsigned long cap, unsigned long *out_size)
+{
+	if (fat_mode_active())
+	{
+		char resolved[128];
+		if (fat_resolve_path(path, resolved, sizeof(resolved)) != 0) return -1;
+		return fat32_read_file_path(resolved, out, cap, out_size);
+	}
+	return fs_read_file(path, out, cap, out_size);
+}
+
+static void gui_save_theme_index(int idx)
+{
+	char tbuf[12];
+	int tp = 0;
+	if (idx < 0) idx = 0;
+	if (idx == 0) tbuf[tp++] = '0';
+	else
+	{
+		char tmp[12];
+		int tn = 0;
+		while (idx > 0) { tmp[tn++] = (char)('0' + (idx % 10)); idx /= 10; }
+		while (tn > 0) tbuf[tp++] = tmp[--tn];
+	}
+	tbuf[tp] = 0;
+	gui_cfg_write("/desktop/gui_theme.cfg", (const unsigned char *)tbuf, (unsigned long)tp);
+}
+
 static void gui_save_custom_themes(void)
 {
 	static char tbuf[1024];
@@ -12188,14 +12429,7 @@ static void gui_save_custom_themes(void)
 	}
 	if (len > 0)
 	{
-		if (fat_mode_active())
-		{
-			char resolved[128];
-			if (fat_resolve_path("/desktop/themes.cfg", resolved, sizeof(resolved)) == 0)
-				fat32_write_file_path(resolved, (const unsigned char *)tbuf, len);
-		}
-		else
-			fs_write_file("/desktop/themes.cfg", (const unsigned char *)tbuf, len);
+		gui_cfg_write("/desktop/themes.cfg", (const unsigned char *)tbuf, (unsigned long)len);
 	}
 }
 
@@ -12220,16 +12454,7 @@ static void gui_load_custom_themes(void)
 	static unsigned char fbuf[1024];
 	unsigned long fsize = 0;
 	int ok = 0;
-	if (fat_mode_active())
-	{
-		char resolved[128];
-		if (fat_resolve_path("/desktop/themes.cfg", resolved, sizeof(resolved)) == 0)
-			if (fat32_read_file_path(resolved, fbuf, sizeof(fbuf) - 1, &fsize) == 0) ok = 1;
-	}
-	else
-	{
-		if (fs_read_file("/desktop/themes.cfg", fbuf, sizeof(fbuf) - 1, &fsize) == 0) ok = 1;
-	}
+	if (gui_cfg_read("/desktop/themes.cfg", fbuf, sizeof(fbuf) - 1, &fsize) == 0) ok = 1;
 	if (!ok || fsize == 0) return;
 	fbuf[fsize] = 0;
 	/* Parse lines */
@@ -13372,6 +13597,8 @@ static void gui_event_loop(void)
 					if (thi >= 0)
 					{
 						gui_current_theme = thi;
+						/* Persist theme selection */
+						gui_save_theme_index(thi);
 						gui_start_menu_open = 0;
 						gui_theme_menu_open = 0;
 						need_redraw = 1;
@@ -13651,7 +13878,7 @@ static void gui_event_loop(void)
 						bpx, bpy, pw->paint_brush_size, dc);
 					pw->paint_line_x0 = bpx;
 					pw->paint_line_y0 = bpy;
-					dirty = 1;
+					need_redraw = 1;
 				}
 				/* For line/rect tools, just track the endpoint — draw on release */
 			}
@@ -14143,6 +14370,45 @@ static void gui_event_loop(void)
 								fwin->text_row = 0;
 								need_redraw = 1;
 							}
+							else if (string_starts_with(cmd, "guitheme ") || string_starts_with(cmd, "guitheme\t"))
+							{
+								/* Switch GUI desktop theme by name from terminal */
+								const char *gtn = cmd + 9;
+								int gti, found = 0;
+								while (*gtn == ' ') gtn++;
+								for (gti = 0; gti < GUI_THEME_COUNT; gti++)
+								{
+									if (gui_themes[gti].name && string_equals_ci(gui_themes[gti].name, gtn))
+									{
+										gui_current_theme = gti;
+										/* Persist */
+										gui_save_theme_index(gti);
+										gui_win_write_line(gui_focused, "GUI theme changed.");
+										found = 1;
+										break;
+									}
+								}
+								if (!found)
+									gui_win_write_line(gui_focused, "GUI theme not found. Use Start > Theme menu.");
+								need_redraw = 1;
+							}
+							else if (string_equals(cmd, "guithemes"))
+							{
+								int gti;
+								gui_win_write_line(gui_focused, "GUI themes:");
+								for (gti = 0; gti < GUI_THEME_COUNT; gti++)
+								{
+									if (gui_themes[gti].name)
+									{
+										gui_win_write(gui_focused, "  ");
+										gui_win_write(gui_focused, gui_themes[gti].name);
+										if (gti == gui_current_theme)
+											gui_win_write(gui_focused, " (active)");
+										gui_win_putc(gui_focused, '\n');
+									}
+								}
+								need_redraw = 1;
+							}
 							else if (ci > 0)
 							{
 								unsigned long ki = 0;
@@ -14238,6 +14504,21 @@ static void cmd_gui(const char *args)
 
 	/* Load any saved custom themes */
 	gui_load_custom_themes();
+
+	/* Load persisted theme selection */
+	{
+		static unsigned char tdata[16];
+		unsigned long tsize = 0;
+		if (gui_cfg_read("/desktop/gui_theme.cfg", tdata, sizeof(tdata) - 1, &tsize) == 0)
+		{
+			int ti = 0, i2;
+			tdata[tsize] = 0;
+			for (i2 = 0; tdata[i2] >= '0' && tdata[i2] <= '9'; i2++)
+				ti = ti * 10 + (tdata[i2] - '0');
+			if (ti >= 0 && ti < GUI_THEME_COUNT)
+				gui_current_theme = ti;
+		}
+	}
 
 	/* Create initial terminal window */
 	{
@@ -20350,6 +20631,17 @@ static void run_command_dispatch(void)
 	{
 		cmd_gui("");
 	}
+	else if (string_starts_with(input_buffer, "beep"))
+	{
+		if (input_buffer[4] == ' ') cmd_beep(input_buffer + 5);
+		else if (input_buffer[4] == '\0') cmd_beep("");
+		else { terminal_write_line("Usage: beep [freq] [duration_ms]"); }
+	}
+	else if (string_starts_with(input_buffer, "play"))
+	{
+		if (input_buffer[4] == ' ') cmd_play(input_buffer + 5);
+		else terminal_write_line("Usage: play <notes>  e.g. play C4 D4 E4 G4");
+	}
 	else
 	{
 		terminal_write_line("Unknown command. Type help for a list.");
@@ -21823,6 +22115,64 @@ void terminal_init(unsigned long mb2_info_addr)
 	serial_ready = serial_init();
 	memmap_init(mb2_info_addr);
 	terminal_auto_fatmount();
+
+	/* Sync built-in scripts to FAT if mounted */
+	if (fat_mode_active())
+	{
+		unsigned char probe[4];
+		unsigned long probe_size = 0;
+		fat32_mkdir_path("/scripts");
+		/* Only write if file doesn't already exist on FAT */
+		if (fat32_read_file_path("/scripts/demo.sh", probe, sizeof(probe), &probe_size) != 0)
+		{
+			const char *ram_text;
+			if (fs_read_text("/scripts/demo.sh", &ram_text) == 0)
+				terminal_write_fat_text("/scripts/demo.sh", ram_text);
+		}
+		if (fat32_read_file_path("/scripts/c64-demo.sh", probe, sizeof(probe), &probe_size) != 0)
+		{
+			const char *ram_text;
+			if (fs_read_text("/scripts/c64-demo.sh", &ram_text) == 0)
+				terminal_write_fat_text("/scripts/c64-demo.sh", ram_text);
+		}
+		if (fat32_read_file_path("/scripts/demo.bas", probe, sizeof(probe), &probe_size) != 0)
+		{
+			const char *ram_text;
+			if (fs_read_text("/scripts/demo.bas", &ram_text) == 0)
+				terminal_write_fat_text("/scripts/demo.bas", ram_text);
+		}
+		if (fat32_read_file_path("/scripts/tiny-basic-demo.bas", probe, sizeof(probe), &probe_size) != 0)
+		{
+			const char *ram_text;
+			if (fs_read_text("/scripts/tiny-basic-demo.bas", &ram_text) == 0)
+				terminal_write_fat_text("/scripts/tiny-basic-demo.bas", ram_text);
+		}
+		if (fat32_read_file_path("/scripts/tic-tac-toe.bas", probe, sizeof(probe), &probe_size) != 0)
+		{
+			const char *ram_text;
+			if (fs_read_text("/scripts/tic-tac-toe.bas", &ram_text) == 0)
+				terminal_write_fat_text("/scripts/tic-tac-toe.bas", ram_text);
+		}
+		if (fat32_read_file_path("/scripts/colors.sh", probe, sizeof(probe), &probe_size) != 0)
+		{
+			const char *ram_text;
+			if (fs_read_text("/scripts/colors.sh", &ram_text) == 0)
+				terminal_write_fat_text("/scripts/colors.sh", ram_text);
+		}
+		if (fat32_read_file_path("/scripts/hexrain.bas", probe, sizeof(probe), &probe_size) != 0)
+		{
+			const char *ram_text;
+			if (fs_read_text("/scripts/hexrain.bas", &ram_text) == 0)
+				terminal_write_fat_text("/scripts/hexrain.bas", ram_text);
+		}
+		if (fat32_read_file_path("/scripts/hexrain.sh", probe, sizeof(probe), &probe_size) != 0)
+		{
+			const char *ram_text;
+			if (fs_read_text("/scripts/hexrain.sh", &ram_text) == 0)
+				terminal_write_fat_text("/scripts/hexrain.sh", ram_text);
+		}
+	}
+
 	terminal_autorun_boot_begin();
 	screen_set_style(SCREEN_STYLE_BOLD);
 	terminal_write_colored("TG11 OS (64-bit)", color_bold_variant(terminal_text_color));
