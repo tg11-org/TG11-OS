@@ -924,7 +924,7 @@ static const struct manual_entry manual_entries[] = {
 	{"mkdir", "create a directory", "mkdir <path>", "Creates one directory at the given path.", "mkdir /games", "ls touch rm", "filesystem directory create"},
 	{"touch", "create an empty file", "touch <path>", "Creates a zero-length file if it does not already exist.", "touch notes.txt", "write cat rm", "filesystem file create"},
 	{"write", "replace a file with text", "write <path> <text>", "Writes the provided text into a file, replacing any previous contents.", "write note.txt hello", "touch cat edit", "filesystem file write text"},
-	{"cat", "print a file to the terminal", "cat <path>", "Reads a text file and writes it to the terminal.", "cat scripts/tic-tac-toe.bas", "write edit hexedit", "filesystem file read text"},
+	{"cat", "print a file to the terminal", "cat <path>", "Reads a text file and writes it to the terminal.", "cat scripts/tictac.bas", "write edit hexedit", "filesystem file read text"},
 	{"rm", "remove a file or directory tree", "rm [-r] [-f] <path>", "Deletes one file or recursively removes a directory tree when -r is supplied. -f suppresses some errors.", "rm note.txt\nrm -r games", "cp mv mkdir", "filesystem delete remove recursive"},
 	{"cp", "copy a file or directory tree", "cp [-r] [-n] [-i] <src> <dst>", "Copies files and optionally full directory trees. -n avoids overwrite, -i asks before overwrite when supported.", "cp note.txt note2.txt\ncp -r src backup", "mv rm", "filesystem copy duplicate"},
 	{"mv", "move or rename a file or directory", "mv [-n] [-i] <src> <dst>", "Renames or moves files and directories. -n avoids overwrite, -i asks before overwrite when supported.", "mv old.txt new.txt", "cp rm", "filesystem move rename"},
@@ -939,7 +939,7 @@ static const struct manual_entry manual_entries[] = {
 	{"run", "execute a shell script file", "run [-x] [-t <1..3600>] <path>", "Runs one script file through the shell. -x echoes each line before executing it, and -t sets a per-script timeout in seconds. Script errors now report line numbers for control-flow mistakes, cancel, timeout, and unknown commands.", "run boot.scr\nrun -x test.scr\nrun -t 20 boot.scr", "basic edit autorun", "script shell batch timeout diagnostics"},
 	{"motd", "print the message of the day", "motd", "Prints the boot message text from /motd.txt on FAT when present, otherwise from /etc/motd.txt in RAM FS. MOTD rendering supports the same inline color and style tokens as echo, including &NN and &r.", "motd", "echo autorun", "motd boot banner colors"},
 	{"autorun", "configure the delayed boot script runner", "autorun [show|log|off|always|once|rearm|stop|run|safe <on|off|show>|delay <0..3600>]", "Controls whether /autorun.sh on FAT, or /etc/autorun.sh in RAM FS, executes after boot. show reports current mode, safe mode, delay, pending state, last status, and source. log shows the last execution status/source. safe enables the crash guard that skips autorun after an unclean reboot until the system survives the clean-boot window.", "autorun show\nautorun always\nautorun delay 10\nautorun safe on\nautorun log", "run motd fatmount", "autorun boot script startup safe mode delay"},
-	{"basic", "run a Tiny BASIC program", "basic <path>", "Loads and runs a Tiny BASIC program from the filesystem.", "basic scripts/tic-tac-toe.bas", "run edit", "basic interpreter program"},
+	{"basic", "run a Tiny BASIC program", "basic <path>", "Loads and runs a Tiny BASIC program from the filesystem.", "basic scripts/tictac.bas", "run edit", "basic interpreter program"},
 	{"elfinfo", "inspect ELF64 headers and symbol metadata", "elfinfo <path>", "Parses an ELF64 file without executing it and prints header fields, PT_LOAD range, and how many named defined symbols were found.", "elfinfo /app.elf", "elfsym elfaddr exec", "elf symbols debug headers metadata"},
 	{"elfsegs", "list ELF64 program headers", "elfsegs <path>", "Prints each program header with vaddr, offset, file size, memory size, alignment, and load-validation hints.", "elfsegs /app.elf", "elfinfo elfsym exec", "elf program headers segments load layout"},
 	{"elfsects", "list ELF64 section headers", "elfsects <path>", "Prints section headers with name, type, address, offset, size, and links to help inspect ELF layout and symbols.", "elfsects /app.elf", "elfinfo elfsegs elfsym", "elf sections shdr layout debug"},
@@ -2549,9 +2549,9 @@ static void ensure_theme_files(void)
 			"60 PRINT \"Done counting\"\n"
 			"70 END\n");
 	}
-	if (fs_read_text("/scripts/tiny-basic-demo.bas", &existing) != 0)
+	if (fs_read_text("/scripts/tinybas.bas", &existing) != 0)
 	{
-		fs_write_text("/scripts/tiny-basic-demo.bas",
+		fs_write_text("/scripts/tinybas.bas",
 			"10 PRINT \"TG11 Tiny BASIC v4 demo\";\n"
 			"20 PRINT \" (arrays + funcs)\"\n"
 			"30 DIM A(5)\n"
@@ -2584,9 +2584,9 @@ static void ensure_theme_files(void)
 			"350 RETURN\n"
 			"900 DATA 7, 42, \"synthwave\"\n");
 	}
-	if (fs_read_text("/scripts/tic-tac-toe.bas", &existing) != 0)
+	if (fs_read_text("/scripts/tictac.bas", &existing) != 0)
 	{
-		fs_write_text("/scripts/tic-tac-toe.bas",
+		fs_write_text("/scripts/tictac.bas",
 			"10 CLS\n"
 			"20 DIM B(9)\n"
 			"30 P = 1\n"
@@ -12386,7 +12386,7 @@ static void gui_save_theme_index(int idx)
 		while (tn > 0) tbuf[tp++] = tmp[--tn];
 	}
 	tbuf[tp] = 0;
-	gui_cfg_write("/desktop/gui_theme.cfg", (const unsigned char *)tbuf, (unsigned long)tp);
+	gui_cfg_write("/desktop/guitheme.cfg", (const unsigned char *)tbuf, (unsigned long)tp);
 }
 
 static void gui_save_custom_themes(void)
@@ -14509,7 +14509,7 @@ static void cmd_gui(const char *args)
 	{
 		static unsigned char tdata[16];
 		unsigned long tsize = 0;
-		if (gui_cfg_read("/desktop/gui_theme.cfg", tdata, sizeof(tdata) - 1, &tsize) == 0)
+		if (gui_cfg_read("/desktop/guitheme.cfg", tdata, sizeof(tdata) - 1, &tsize) == 0)
 		{
 			int ti = 0, i2;
 			tdata[tsize] = 0;
@@ -22141,17 +22141,17 @@ void terminal_init(unsigned long mb2_info_addr)
 			if (fs_read_text("/scripts/demo.bas", &ram_text) == 0)
 				terminal_write_fat_text("/scripts/demo.bas", ram_text);
 		}
-		if (fat32_read_file_path("/scripts/tiny-basic-demo.bas", probe, sizeof(probe), &probe_size) != 0)
+		if (fat32_read_file_path("/scripts/tinybas.bas", probe, sizeof(probe), &probe_size) != 0)
 		{
 			const char *ram_text;
-			if (fs_read_text("/scripts/tiny-basic-demo.bas", &ram_text) == 0)
-				terminal_write_fat_text("/scripts/tiny-basic-demo.bas", ram_text);
+			if (fs_read_text("/scripts/tinybas.bas", &ram_text) == 0)
+				terminal_write_fat_text("/scripts/tinybas.bas", ram_text);
 		}
-		if (fat32_read_file_path("/scripts/tic-tac-toe.bas", probe, sizeof(probe), &probe_size) != 0)
+		if (fat32_read_file_path("/scripts/tictac.bas", probe, sizeof(probe), &probe_size) != 0)
 		{
 			const char *ram_text;
-			if (fs_read_text("/scripts/tic-tac-toe.bas", &ram_text) == 0)
-				terminal_write_fat_text("/scripts/tic-tac-toe.bas", ram_text);
+			if (fs_read_text("/scripts/tictac.bas", &ram_text) == 0)
+				terminal_write_fat_text("/scripts/tictac.bas", ram_text);
 		}
 		if (fat32_read_file_path("/scripts/colors.sh", probe, sizeof(probe), &probe_size) != 0)
 		{
