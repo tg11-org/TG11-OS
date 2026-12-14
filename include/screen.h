@@ -47,5 +47,20 @@ void screen_fb_draw_char(unsigned int px, unsigned int py, char ch, unsigned int
 void screen_fb_draw_string(unsigned int px, unsigned int py, const char *s, unsigned int fg, unsigned int bg);
 unsigned int screen_fb_font_w(void);
 unsigned int screen_fb_cell_h(void);
+/* Batch drawing: everything drawn between begin and end reaches the
+   screen in one copy at end_frame (calls may nest). */
+void screen_fb_begin_frame(void);
+void screen_fb_end_frame(void);
+/* Copy a block of 0xRRGGBB pixels to the screen. */
+void screen_fb_blit(unsigned int x, unsigned int y, unsigned int w, unsigned int h,
+	const unsigned int *src, unsigned int src_stride);
+/* While suppressed, the text console keeps its contents but does not
+   draw, so text output cannot paint over the GUI desktop. */
+void screen_fb_set_text_suppressed(int on);
+void screen_fb_redraw_text(void);
+/* Called by the panic handlers so their text is always visible. */
+void screen_panic_reset(void);
+/* Undo screen_panic_reset() after a fault the system recovers from. */
+void screen_panic_restore(void);
 
 #endif

@@ -139,6 +139,53 @@ static int terminal_output_capture = 0;
 static char *terminal_output_buf = (void *)0;
 static unsigned long terminal_output_buf_size = 0;
 static unsigned long terminal_output_buf_len = 0;
+/* Optional: colour of each captured character (used by GUI terminals).
+   Only written while terminal_output_buf is the buffer it was set up
+   with, and never past terminal_output_attr_size entries. */
+static unsigned char *terminal_output_attr_buf = (void *)0;
+static unsigned long terminal_output_attr_size = 0;
+
+/* Full output-capture state, so a nested capture (a pipe or redirect run
+   from a GUI terminal or script) can hand the outer capture back intact. */
+struct terminal_capture_state
+{
+	int capture;
+	char *buf;
+	unsigned long size;
+	unsigned long len;
+	unsigned char *attr_buf;
+	unsigned long attr_size;
+};
+
+static void terminal_capture_push(struct terminal_capture_state *saved, char *buf, unsigned long size)
+{
+	saved->capture = terminal_output_capture;
+	saved->buf = terminal_output_buf;
+	saved->size = terminal_output_buf_size;
+	saved->len = terminal_output_buf_len;
+	saved->attr_buf = terminal_output_attr_buf;
+	saved->attr_size = terminal_output_attr_size;
+	terminal_output_capture = 1;
+	terminal_output_buf = buf;
+	terminal_output_buf_size = size;
+	terminal_output_buf_len = 0;
+	terminal_output_attr_buf = (void *)0; /* nested captures keep no colours */
+	terminal_output_attr_size = 0;
+	if (buf != (void *)0 && size > 0) buf[0] = '\0';
+}
+
+/* Restores the outer capture and returns how many bytes the inner one got. */
+static unsigned long terminal_capture_pop(const struct terminal_capture_state *saved)
+{
+	unsigned long n = terminal_output_buf_len;
+	terminal_output_capture = saved->capture;
+	terminal_output_buf = saved->buf;
+	terminal_output_buf_size = saved->size;
+	terminal_output_buf_len = saved->len;
+	terminal_output_attr_buf = saved->attr_buf;
+	terminal_output_attr_size = saved->attr_size;
+	return n;
+}
 
 /* Pipe stdin: set when the right-side of a pipe is running */
 static const char *pipe_stdin_buf = (void *)0;
@@ -338,6 +385,7 @@ struct gui_window {
 	int paint_tool;             /* GUI_PAINT_TOOL_* */
 	int paint_brush_size;       /* brush radius: 1,2,3,5 */
 	int paint_line_x0, paint_line_y0; /* line/rect start point */
+	int paint_line_x1, paint_line_y1; /* line/rect current end (preview) */
 	/* Editor-specific state */
 	int editor_modified;        /* unsaved changes flag */
 	char filepath[128];         /* editor: opened file path; explorer: cwd */
@@ -1404,6 +1452,8 @@ static void terminal_putc(char c)
 	{
 		if (terminal_output_buf_len + 1 < terminal_output_buf_size)
 		{
+			if (terminal_output_attr_buf != (void *)0 && terminal_output_buf_len < terminal_output_attr_size)
+				terminal_output_attr_buf[terminal_output_buf_len] = screen_get_color();
 			terminal_output_buf[terminal_output_buf_len++] = c;
 			terminal_output_buf[terminal_output_buf_len] = '\0';
 		}
@@ -1459,6 +1509,33 @@ void terminal_write_line(const char *str)
 {
 	terminal_write(str);
 	terminal_putc('\n');
+}
+
+static struct terminal_capture_state terminal_panic_saved_capture;
+static unsigned char terminal_panic_saved_color = 0x0F;
+
+void terminal_panic_prepare(void)
+{
+	terminal_panic_saved_capture.capture = terminal_output_capture;
+	terminal_panic_saved_capture.buf = terminal_output_buf;
+	terminal_panic_saved_capture.size = terminal_output_buf_size;
+	terminal_panic_saved_capture.len = terminal_output_buf_len;
+	terminal_panic_saved_capture.attr_buf = terminal_output_attr_buf;
+	terminal_panic_saved_capture.attr_size = terminal_output_attr_size;
+	terminal_panic_saved_color = screen_get_color();
+	terminal_output_capture = 0;
+	terminal_output_buf = (void *)0;
+	terminal_output_buf_len = 0;
+	terminal_output_attr_buf = (void *)0;
+	terminal_output_attr_size = 0;
+	screen_panic_reset();
+}
+
+void terminal_panic_restore(void)
+{
+	(void)terminal_capture_pop(&terminal_panic_saved_capture);
+	screen_set_color(terminal_panic_saved_color);
+	screen_panic_restore();
 }
 
 /* ================================================================== */
@@ -11717,15 +11794,30 @@ static void gui_paint_buf_clear(void)
 		gui_paint_pixels[i] = 0xFFFFFF;
 }
 
+/* Paint operations are clipped to the part of the canvas that is visible
+   in the window, so strokes and fills never land in hidden buffer areas. */
+static int gui_paint_clip_w = GUI_PAINT_BUF_W;
+static int gui_paint_clip_h = GUI_PAINT_BUF_H;
+
+static void gui_paint_set_clip(int w, int h)
+{
+	if (w > GUI_PAINT_BUF_W) w = GUI_PAINT_BUF_W;
+	if (h > GUI_PAINT_BUF_H) h = GUI_PAINT_BUF_H;
+	if (w < 0) w = 0;
+	if (h < 0) h = 0;
+	gui_paint_clip_w = w;
+	gui_paint_clip_h = h;
+}
+
 static void gui_paint_buf_set(int px, int py, unsigned int color)
 {
-	if (px >= 0 && px < GUI_PAINT_BUF_W && py >= 0 && py < GUI_PAINT_BUF_H)
+	if (px >= 0 && px < gui_paint_clip_w && py >= 0 && py < gui_paint_clip_h)
 		gui_paint_pixels[py * GUI_PAINT_BUF_W + px] = color;
 }
 
 static unsigned int gui_paint_buf_get(int px, int py)
 {
-	if (px >= 0 && px < GUI_PAINT_BUF_W && py >= 0 && py < GUI_PAINT_BUF_H)
+	if (px >= 0 && px < gui_paint_clip_w && py >= 0 && py < gui_paint_clip_h)
 		return gui_paint_pixels[py * GUI_PAINT_BUF_W + px];
 	return 0xFFFFFF;
 }
@@ -11770,56 +11862,123 @@ static void gui_paint_buf_rect(int x0, int y0, int x1, int y1, int radius, unsig
 	gui_paint_buf_line(x0, y1, x0, y0, radius, color);
 }
 
-/* Flood fill in paint buffer (iterative scanline approach) */
+/* Flood fill in paint buffer (scanline, 4-connected).
+   Filled pixels are first marked with a colour no palette entry can have,
+   so a fill colour that already exists elsewhere is never mistaken for
+   fill progress. If the seed stack ever runs out, the canvas is rescanned
+   for unfilled pixels touching the marked area, so the fill always
+   completes instead of leaving gaps. */
+#define GUI_PAINT_FILL_MARK  0xFF000000U
+#define GUI_PAINT_FILL_STACK 32768
+static unsigned int gui_paint_fill_stack[GUI_PAINT_FILL_STACK];
+
 static void gui_paint_buf_flood(int sx, int sy, unsigned int fill_color)
 {
-	/* Scanline flood fill with proper span seeding */
-	static int fill_stack[16384]; /* pairs of x,y — one seed per span */
 	int sp = 0;
+	int overflow;
+	int w = gui_paint_clip_w;
+	int h = gui_paint_clip_h;
+	int x, y;
 	unsigned int target;
-	if (sx < 0 || sx >= GUI_PAINT_BUF_W || sy < 0 || sy >= GUI_PAINT_BUF_H) return;
+
+	if (sx < 0 || sx >= w || sy < 0 || sy >= h) return;
 	target = gui_paint_buf_get(sx, sy);
 	if (target == fill_color) return;
-	fill_stack[sp++] = sx; fill_stack[sp++] = sy;
-	while (sp > 0)
+
+#define GUI_FILL_PUSH(px_, py_) \
+	do { \
+		if (sp < GUI_PAINT_FILL_STACK) gui_paint_fill_stack[sp++] = ((unsigned int)(py_) << 16) | (unsigned int)(px_); \
+		else overflow = 1; \
+	} while (0)
+
+	overflow = 0;
+	GUI_FILL_PUSH(sx, sy);
+	for (;;)
 	{
-		int cy = fill_stack[--sp];
-		int cx = fill_stack[--sp];
-		int lx, rx, x;
-		if (cy < 0 || cy >= GUI_PAINT_BUF_H) continue;
-		if (cx < 0 || cx >= GUI_PAINT_BUF_W) continue;
-		if (gui_paint_buf_get(cx, cy) != target) continue;
-		/* Scan left */
-		lx = cx;
-		while (lx > 0 && gui_paint_buf_get(lx - 1, cy) == target) lx--;
-		/* Scan right */
-		rx = cx;
-		while (rx < GUI_PAINT_BUF_W - 1 && gui_paint_buf_get(rx + 1, cy) == target) rx++;
-		/* Fill the scanline */
-		for (x = lx; x <= rx; x++)
-			gui_paint_buf_set(x, cy, fill_color);
-		/* Push one seed per contiguous span on row above */
-		if (cy > 0)
+		while (sp > 0)
 		{
-			int in_span = 0;
+			unsigned int seed = gui_paint_fill_stack[--sp];
+			int cx = (int)(seed & 0xFFFFU);
+			int cy = (int)(seed >> 16);
+			int lx, rx, ny;
+			if (gui_paint_buf_get(cx, cy) != target) continue;
+			lx = cx;
+			while (lx > 0 && gui_paint_buf_get(lx - 1, cy) == target) lx--;
+			rx = cx;
+			while (rx < w - 1 && gui_paint_buf_get(rx + 1, cy) == target) rx++;
 			for (x = lx; x <= rx; x++)
+				gui_paint_pixels[cy * GUI_PAINT_BUF_W + x] = GUI_PAINT_FILL_MARK;
+			/* One seed per run of target pixels on the rows above and below */
+			for (ny = cy - 1; ny <= cy + 1; ny += 2)
 			{
-				if (gui_paint_buf_get(x, cy - 1) == target) {
-					if (!in_span && sp < 16382) { fill_stack[sp++] = x; fill_stack[sp++] = cy - 1; in_span = 1; }
-				} else { in_span = 0; }
+				int in_run = 0;
+				if (ny < 0 || ny >= h) continue;
+				for (x = lx; x <= rx; x++)
+				{
+					if (gui_paint_buf_get(x, ny) == target)
+					{
+						if (!in_run) { GUI_FILL_PUSH(x, ny); in_run = 1; }
+					}
+					else in_run = 0;
+				}
 			}
 		}
-		/* Push one seed per contiguous span on row below */
-		if (cy < GUI_PAINT_BUF_H - 1)
+		if (!overflow) break;
+		/* Stack ran out at some point: find any target pixel that touches
+		   the filled area and keep going from there. */
+		overflow = 0;
+		for (y = 0; y < h; y++)
 		{
-			int in_span = 0;
-			for (x = lx; x <= rx; x++)
+			for (x = 0; x < w; x++)
 			{
-				if (gui_paint_buf_get(x, cy + 1) == target) {
-					if (!in_span && sp < 16382) { fill_stack[sp++] = x; fill_stack[sp++] = cy + 1; in_span = 1; }
-				} else { in_span = 0; }
+				if (gui_paint_pixels[y * GUI_PAINT_BUF_W + x] != target) continue;
+				if ((x > 0 && gui_paint_pixels[y * GUI_PAINT_BUF_W + x - 1] == GUI_PAINT_FILL_MARK) ||
+				    (x < w - 1 && gui_paint_pixels[y * GUI_PAINT_BUF_W + x + 1] == GUI_PAINT_FILL_MARK) ||
+				    (y > 0 && gui_paint_pixels[(y - 1) * GUI_PAINT_BUF_W + x] == GUI_PAINT_FILL_MARK) ||
+				    (y < h - 1 && gui_paint_pixels[(y + 1) * GUI_PAINT_BUF_W + x] == GUI_PAINT_FILL_MARK))
+					GUI_FILL_PUSH(x, y);
 			}
 		}
+		if (sp == 0) break;
+	}
+#undef GUI_FILL_PUSH
+
+	for (y = 0; y < h; y++)
+		for (x = 0; x < w; x++)
+			if (gui_paint_pixels[y * GUI_PAINT_BUF_W + x] == GUI_PAINT_FILL_MARK)
+				gui_paint_pixels[y * GUI_PAINT_BUF_W + x] = fill_color;
+}
+
+/* Draw a line/rect preview straight to the screen (not the buffer) while
+   the mouse is held, clipped to the visible canvas. */
+static void gui_paint_preview_dot(int ox, int oy, int vw, int vh, int bx, int by, int radius, unsigned int color)
+{
+	int dy, dx;
+	for (dy = -radius; dy <= radius; dy++)
+		for (dx = -radius; dx <= radius; dx++)
+		{
+			int px = bx + dx, py = by + dy;
+			if (dx * dx + dy * dy > radius * radius) continue;
+			if (px < 0 || py < 0 || px >= vw || py >= vh) continue;
+			screen_fb_plot_pixel((unsigned int)(ox + px), (unsigned int)(oy + py), color);
+		}
+}
+
+static void gui_paint_preview_line(int ox, int oy, int vw, int vh, int x0, int y0, int x1, int y1, int radius, unsigned int color)
+{
+	int dx = x1 - x0;
+	int dy = y1 - y0;
+	int sx = (dx > 0) ? 1 : -1;
+	int sy = (dy > 0) ? 1 : -1;
+	int adx = dx * sx, ady = dy * sy;
+	int err = adx - ady, e2;
+	for (;;)
+	{
+		gui_paint_preview_dot(ox, oy, vw, vh, x0, y0, radius, color);
+		if (x0 == x1 && y0 == y1) break;
+		e2 = err * 2;
+		if (e2 > -ady) { err -= ady; x0 += sx; }
+		if (e2 < adx) { err += adx; y0 += sy; }
 	}
 }
 
@@ -11871,7 +12030,6 @@ static void gui_draw_window(int idx)
 		int canvas_y = cy + GUI_PAINT_TOOLBAR_H;
 		int canvas_h = ch - GUI_PAINT_PALETTE_H - GUI_PAINT_TOOLBAR_H;
 		int palette_y = canvas_y + canvas_h;
-		int px, py;
 
 		if (canvas_h < 1) canvas_h = 1;
 
@@ -11909,12 +12067,25 @@ static void gui_draw_window(int idx)
 			int draw_h = canvas_h;
 			if (draw_w > GUI_PAINT_BUF_W) draw_w = GUI_PAINT_BUF_W;
 			if (draw_h > GUI_PAINT_BUF_H) draw_h = GUI_PAINT_BUF_H;
-			for (py = 0; py < draw_h; py++)
+			if (draw_w > 0 && draw_h > 0)
+				screen_fb_blit((unsigned int)cx, (unsigned int)canvas_y, (unsigned int)draw_w, (unsigned int)draw_h,
+					gui_paint_pixels, GUI_PAINT_BUF_W);
+			/* Live preview of a line/rect being dragged out */
+			if (win->paint_drawing && draw_w > 0 && draw_h > 0 &&
+			    (win->paint_tool == GUI_PAINT_TOOL_LINE || win->paint_tool == GUI_PAINT_TOOL_RECT))
 			{
-				for (px = 0; px < draw_w; px++)
+				int x0 = win->paint_line_x0, y0 = win->paint_line_y0;
+				int x1 = win->paint_line_x1, y1 = win->paint_line_y1;
+				int r = win->paint_brush_size;
+				unsigned int pc = win->paint_color;
+				if (win->paint_tool == GUI_PAINT_TOOL_LINE)
+					gui_paint_preview_line(cx, canvas_y, draw_w, draw_h, x0, y0, x1, y1, r, pc);
+				else
 				{
-					screen_fb_plot_pixel((unsigned int)(cx + px), (unsigned int)(canvas_y + py),
-						gui_paint_pixels[py * GUI_PAINT_BUF_W + px]);
+					gui_paint_preview_line(cx, canvas_y, draw_w, draw_h, x0, y0, x1, y0, r, pc);
+					gui_paint_preview_line(cx, canvas_y, draw_w, draw_h, x1, y0, x1, y1, r, pc);
+					gui_paint_preview_line(cx, canvas_y, draw_w, draw_h, x1, y1, x0, y1, r, pc);
+					gui_paint_preview_line(cx, canvas_y, draw_w, draw_h, x0, y1, x0, y0, r, pc);
 				}
 			}
 			/* Fill any extra space (if window is wider/taller than buffer) */
@@ -12539,6 +12710,8 @@ static int gui_create_paint_window(void)
 	win->paint_brush_size = 2;
 	win->paint_line_x0 = 0;
 	win->paint_line_y0 = 0;
+	win->paint_line_x1 = 0;
+	win->paint_line_y1 = 0;
 
 	/* Clear the shared pixel buffer */
 	gui_paint_buf_clear();
@@ -13149,6 +13322,20 @@ static const char *gui_menu_labels[GUI_MENU_ITEMS] = {
 	"Terminal", "Paint", "Editor", "Files", "Hex Edit", "Theme       >", "---", "Exit GUI"
 };
 
+static int gui_theme_valid_count(void);
+
+/* Top of the theme submenu: its bottom lines up with the bottom of the
+   Start menu, so all themes stay on screen above the taskbar. */
+static int gui_theme_menu_top(void)
+{
+	unsigned int sh = screen_fb_height();
+	int bottom = (int)sh - GUI_TASKBAR_H;
+	int smh = gui_theme_valid_count() * GUI_MENU_ITEM_H + 4;
+	int top = bottom - smh;
+	if (top < 0) top = 0;
+	return top;
+}
+
 /* Count how many themes are valid (have a non-null name) */
 static int gui_theme_valid_count(void)
 {
@@ -13210,7 +13397,7 @@ static void gui_draw_start_menu(void)
 	{
 		int tc = gui_theme_valid_count();
 		int smx = mx + GUI_MENU_W + 2;
-		int smy = my; /* align top with main menu */
+		int smy = gui_theme_menu_top();
 		int smh = tc * GUI_MENU_ITEM_H + 4;
 		int smw = 170;
 		int ti;
@@ -13295,9 +13482,10 @@ static int gui_theme_menu_hit(int px, int py)
 	int mx = 6;
 	int my = (int)sh - GUI_TASKBAR_H - GUI_MENU_ITEMS * GUI_MENU_ITEM_H - 4;
 	int smx = mx + GUI_MENU_W + 2;
-	int smy = my;
+	int smy = gui_theme_menu_top();
 	int smw = 170;
 	int ti = 0, i;
+	(void)my;
 	if (!gui_theme_menu_open) return -1;
 	if (px < smx || px >= smx + smw) return -1;
 
@@ -13325,7 +13513,7 @@ static int gui_hit_start_button(int px, int py)
 }
 
 /* Write a character to the focused terminal window */
-static void gui_win_putc(int widx, char c)
+static void gui_win_putc_attr(int widx, char c, unsigned char attr)
 {
 	struct gui_window *win;
 	int i;
@@ -13363,14 +13551,14 @@ static void gui_win_putc(int widx, char c)
 			for (i = win->text_cols * (win->text_rows - 1); i < win->text_cols * win->text_rows; i++)
 			{
 				win->text[i] = ' ';
-				win->attrs[i] = 0x0F;
+				win->attrs[i] = terminal_text_color;
 			}
 			win->text_row = win->text_rows - 1;
 		}
 		{
 			int off = win->text_row * win->text_cols + win->text_col;
 			win->text[off] = c;
-			win->attrs[off] = terminal_text_color;
+			win->attrs[off] = attr;
 			win->text_col++;
 		}
 	}
@@ -13386,10 +13574,15 @@ static void gui_win_putc(int widx, char c)
 		for (i = win->text_cols * (win->text_rows - 1); i < win->text_cols * win->text_rows; i++)
 		{
 			win->text[i] = ' ';
-			win->attrs[i] = 0x0F;
+			win->attrs[i] = terminal_text_color;
 		}
 		win->text_row = win->text_rows - 1;
 	}
+}
+
+static void gui_win_putc(int widx, char c)
+{
+	gui_win_putc_attr(widx, c, terminal_text_color);
 }
 
 static void gui_win_write(int widx, const char *s)
@@ -13470,6 +13663,8 @@ static void gui_event_loop(void)
 	unsigned int sh = screen_fb_height();
 	unsigned long last_clock_tick = 0;
 	int need_redraw = 1;
+	int redraw_from = -1; /* redraw only windows from this index up */
+	int frame_open = 0;
 
 	/* Initial mouse position: center of screen */
 	gui_mouse_x = (int)sw / 2;
@@ -13491,12 +13686,20 @@ static void gui_event_loop(void)
 	while (scancode_queue_tail != scancode_queue_head)
 		scancode_queue_tail = (scancode_queue_tail + 1) % SCANCODE_QUEUE_SIZE;
 
+	screen_fb_begin_frame();
 	gui_redraw_all();
+	screen_fb_end_frame();
 
 	for (;;)
 	{
 		int mx, my, mb;
 		int dirty = 0;
+
+		/* Everything drawn during one pass of the loop reaches the screen
+		   in a single copy at the end of the pass: no flashing. */
+		if (frame_open) screen_fb_end_frame();
+		screen_fb_begin_frame();
+		frame_open = 1;
 
 		/* Poll mouse */
 		{
@@ -13578,7 +13781,12 @@ static void gui_event_loop(void)
 			if (dirty)
 				gui_redraw_all();
 			else
+			{
+				/* Keep the Start menu hover highlight following the mouse */
+				if (gui_start_menu_open)
+					gui_draw_start_menu();
 				gui_draw_cursor(gui_mouse_x, gui_mouse_y);
+			}
 		}
 
 		/* Mouse button events */
@@ -13646,6 +13854,7 @@ static void gui_event_loop(void)
 					{
 						gui_active = 0;
 						gui_mouse_prev_buttons = mb;
+						screen_fb_end_frame();
 						return;
 					}
 					/* If click was outside menu or on separator, just close menu */
@@ -13744,9 +13953,12 @@ static void gui_event_loop(void)
 									/* Start drawing on canvas */
 									int bpx = mx - cx2;
 									int bpy = my - canvas_y2;
+									gui_paint_set_clip(cw2, canvas_h);
 									pw->paint_drawing = 1;
 									pw->paint_line_x0 = bpx;
 									pw->paint_line_y0 = bpy;
+									pw->paint_line_x1 = bpx;
+									pw->paint_line_y1 = bpy;
 									if (pw->paint_tool == GUI_PAINT_TOOL_BRUSH ||
 									    pw->paint_tool == GUI_PAINT_TOOL_ERASER)
 									{
@@ -13836,6 +14048,8 @@ static void gui_event_loop(void)
 					int canvas_y3 = pw2->y + GUI_BORDER_W + GUI_TITLEBAR_H + GUI_PAINT_TOOLBAR_H;
 					int bpx2 = mx - cx3;
 					int bpy2 = my - canvas_y3;
+					gui_paint_set_clip(pw2->w - GUI_BORDER_W * 2,
+						pw2->h - GUI_BORDER_W * 2 - GUI_TITLEBAR_H - GUI_PAINT_PALETTE_H - GUI_PAINT_TOOLBAR_H);
 					if (pw2->paint_tool == GUI_PAINT_TOOL_LINE)
 					{
 						gui_paint_buf_line(pw2->paint_line_x0, pw2->paint_line_y0,
@@ -13849,6 +14063,7 @@ static void gui_event_loop(void)
 						need_redraw = 1;
 					}
 					pw2->paint_drawing = 0;
+					need_redraw = 1; /* drop any preview */
 				}
 			}
 			gui_mouse_prev_buttons = mb;
@@ -13865,22 +14080,33 @@ static void gui_event_loop(void)
 			int canvas_h = pw->h - GUI_BORDER_W * 2 - GUI_TITLEBAR_H - GUI_PAINT_PALETTE_H - GUI_PAINT_TOOLBAR_H;
 			int cw2 = pw->w - GUI_BORDER_W * 2;
 
-			if (mx >= cx2 && mx < cx2 + cw2 && my >= canvas_y2 && my < canvas_y2 + canvas_h)
 			{
 				int bpx = mx - cx2;
 				int bpy = my - canvas_y2;
+				gui_paint_set_clip(cw2, canvas_h);
 				if (pw->paint_tool == GUI_PAINT_TOOL_BRUSH ||
 				    pw->paint_tool == GUI_PAINT_TOOL_ERASER)
 				{
-					unsigned int dc = (pw->paint_tool == GUI_PAINT_TOOL_ERASER) ? 0xFFFFFF : pw->paint_color;
-					/* Draw line from last point to current for smooth strokes */
-					gui_paint_buf_line(pw->paint_line_x0, pw->paint_line_y0,
-						bpx, bpy, pw->paint_brush_size, dc);
-					pw->paint_line_x0 = bpx;
-					pw->paint_line_y0 = bpy;
-					need_redraw = 1;
+					if (bpx != pw->paint_line_x0 || bpy != pw->paint_line_y0)
+					{
+						unsigned int dc = (pw->paint_tool == GUI_PAINT_TOOL_ERASER) ? 0xFFFFFF : pw->paint_color;
+						/* Line from the last point to this one (clipped to the
+						   canvas), so strokes stay joined even when the mouse
+						   leaves the canvas and comes back. */
+						gui_paint_buf_line(pw->paint_line_x0, pw->paint_line_y0,
+							bpx, bpy, pw->paint_brush_size, dc);
+						pw->paint_line_x0 = bpx;
+						pw->paint_line_y0 = bpy;
+						if (redraw_from < 0 || redraw_from > gui_focused) redraw_from = gui_focused;
+					}
 				}
-				/* For line/rect tools, just track the endpoint — draw on release */
+				else if (bpx != pw->paint_line_x1 || bpy != pw->paint_line_y1)
+				{
+					/* Line/rect: track the end point and show a preview */
+					pw->paint_line_x1 = bpx;
+					pw->paint_line_y1 = bpy;
+					if (redraw_from < 0 || redraw_from > gui_focused) redraw_from = gui_focused;
+				}
 			}
 		}
 
@@ -14364,7 +14590,7 @@ static void gui_event_loop(void)
 								for (ci2 = 0; ci2 < fwin->text_cols * fwin->text_rows; ci2++)
 								{
 									fwin->text[ci2] = ' ';
-									fwin->attrs[ci2] = 0x0F;
+									fwin->attrs[ci2] = terminal_text_color;
 								}
 								fwin->text_col = 0;
 								fwin->text_row = 0;
@@ -14416,21 +14642,41 @@ static void gui_event_loop(void)
 								input_buffer[ki] = '\0';
 								input_length = ki;
 
+								unsigned char old_text_color = terminal_text_color;
+								int cmd_widx = gui_focused;
+								static char gui_capture_buf[4096];
+								static unsigned char gui_capture_attrs[4096];
 								terminal_output_capture = 1;
-								{
-									static char gui_capture_buf[4096];
-									terminal_output_buf = gui_capture_buf;
-									terminal_output_buf_size = sizeof(gui_capture_buf);
-									terminal_output_buf_len = 0;
-								}
+								terminal_output_buf = gui_capture_buf;
+								terminal_output_buf_size = sizeof(gui_capture_buf);
+								terminal_output_buf_len = 0;
+								terminal_output_attr_buf = gui_capture_attrs;
+								terminal_output_attr_size = sizeof(gui_capture_attrs);
+								screen_set_color(terminal_text_color);
 								suppress_prompt = 1;
 								run_command_dispatch();
 								suppress_prompt = 0;
 								terminal_output_capture = 0;
+								terminal_output_attr_buf = (void *)0;
+								terminal_output_attr_size = 0;
+								screen_set_color(terminal_text_color);
+								/* Commands like 'color text' or 'theme' change the default
+								   text colour: recolour what is already in the window so
+								   the change shows straight away, like a real console. */
+								if (terminal_text_color != old_text_color &&
+								    cmd_widx >= 0 && cmd_widx < gui_window_count &&
+								    gui_windows[cmd_widx].wtype == GUI_WTYPE_TERMINAL)
+								{
+									struct gui_window *cw = &gui_windows[cmd_widx];
+									int ai;
+									for (ai = 0; ai < cw->text_cols * cw->text_rows; ai++)
+										if (cw->attrs[ai] == old_text_color) cw->attrs[ai] = terminal_text_color;
+								}
 								{
 									unsigned long oi;
 									for (oi = 0; oi < terminal_output_buf_len; oi++)
-										gui_win_putc(gui_focused, terminal_output_buf[oi]);
+										gui_win_putc_attr(cmd_widx, terminal_output_buf[oi],
+											oi < sizeof(gui_capture_attrs) ? gui_capture_attrs[oi] : terminal_text_color);
 								}
 								terminal_output_buf = (void *)0;
 								terminal_output_buf_len = 0;
@@ -14476,6 +14722,22 @@ static void gui_event_loop(void)
 			gui_redraw_all();
 			need_redraw = 0;
 		}
+		else if (redraw_from >= 0 && redraw_from < gui_window_count)
+		{
+			/* Only one window changed (e.g. a paint stroke): redraw it and
+			   anything stacked above it, not the whole desktop. */
+			int wi;
+			gui_restore_under_cursor(gui_mouse_x, gui_mouse_y);
+			for (wi = redraw_from; wi < gui_window_count; wi++)
+				gui_draw_window(wi);
+			if (gui_start_menu_open)
+				gui_draw_start_menu();
+			gui_draw_cursor(gui_mouse_x, gui_mouse_y);
+		}
+		redraw_from = -1;
+
+		screen_fb_end_frame();
+		frame_open = 0;
 
 		/* Keep network stack alive */
 		net_poll();
@@ -14531,12 +14793,17 @@ static void cmd_gui(const char *args)
 		}
 	}
 
+	/* The desktop owns the framebuffer now: text console output (from
+	   commands like theme, clear or display) must not paint over it. */
+	screen_fb_set_text_suppressed(1);
+
 	gui_event_loop();
 
 	/* Re-enable preemptive scheduling */
 	task_set_preemption(1);
 
 	/* Restore text mode display */
+	screen_fb_set_text_suppressed(0);
 	screen_clear();
 	terminal_write_line("Returned to text mode.");
 	terminal_prompt();
@@ -21155,20 +21422,17 @@ static void run_command_single(void)
 			right_cmd[ri] = '\0';
 
 			/* Run left command with output capture */
-			terminal_output_capture = 1;
-			terminal_output_buf = pipe_buf;
-			terminal_output_buf_size = sizeof(pipe_buf);
-			terminal_output_buf_len = 0;
-			pipe_buf[0] = '\0';
+			{
+				struct terminal_capture_state outer_cap;
+				unsigned long pipe_len;
+				terminal_capture_push(&outer_cap, pipe_buf, sizeof(pipe_buf));
+				run_command_dispatch();
+				pipe_len = terminal_capture_pop(&outer_cap);
 
-			run_command_dispatch();
-
-			terminal_output_capture = 0;
-			terminal_output_buf = (void *)0;
-
-			/* Make captured output available as pipe stdin */
-			pipe_stdin_buf = pipe_buf;
-			pipe_stdin_len = terminal_output_buf_len;
+				/* Make captured output available as pipe stdin */
+				pipe_stdin_buf = pipe_buf;
+				pipe_stdin_len = pipe_len;
+			}
 
 			/* Set up right command — may contain further pipes */
 			for (pi = 0; right_cmd[pi] && pi + 1 < sizeof(input_buffer); pi++)
@@ -21210,20 +21474,17 @@ static void run_command_single(void)
 					right2[r2i] = '\0';
 
 					/* Run the current middle command with capture */
-					terminal_output_capture = 1;
-					terminal_output_buf = pipe_buf2;
-					terminal_output_buf_size = sizeof(pipe_buf2);
-					terminal_output_buf_len = 0;
-					pipe_buf2[0] = '\0';
+					{
+						struct terminal_capture_state outer_cap2;
+						unsigned long pipe_len2;
+						terminal_capture_push(&outer_cap2, pipe_buf2, sizeof(pipe_buf2));
+						run_command_dispatch();
+						pipe_len2 = terminal_capture_pop(&outer_cap2);
 
-					run_command_dispatch();
-
-					terminal_output_capture = 0;
-					terminal_output_buf = (void *)0;
-
-					/* Update pipe stdin with the new captured output */
-					pipe_stdin_buf = pipe_buf2;
-					pipe_stdin_len = terminal_output_buf_len;
+						/* Update pipe stdin with the new captured output */
+						pipe_stdin_buf = pipe_buf2;
+						pipe_stdin_len = pipe_len2;
+					}
 
 					/* Set up the final (or next) command */
 					for (pi2 = 0; right2[pi2] && pi2 + 1 < sizeof(input_buffer); pi2++)
@@ -21274,16 +21535,12 @@ static void run_command_single(void)
 			}
 
 			/* Run command with output capture */
-			terminal_output_capture = 1;
-			terminal_output_buf = redir_buf;
-			terminal_output_buf_size = sizeof(redir_buf);
-			terminal_output_buf_len = 0;
-			redir_buf[0] = '\0';
-
+			{
+			struct terminal_capture_state outer_cap;
+			unsigned long redir_len;
+			terminal_capture_push(&outer_cap, redir_buf, sizeof(redir_buf));
 			run_command_dispatch();
-
-			terminal_output_capture = 0;
-			terminal_output_buf = (void *)0;
+			redir_len = terminal_capture_pop(&outer_cap);
 
 			/* Write captured output to file */
 			if (fat_mode_active())
@@ -21297,17 +21554,17 @@ static void run_command_single(void)
 				{
 					unsigned char existing[FS_MAX_FILE_SIZE];
 					unsigned long existing_size = 0;
-					fat32_read_file_path(full_redir, existing, sizeof(existing) - terminal_output_buf_len - 1, &existing_size);
+					fat32_read_file_path(full_redir, existing, sizeof(existing) - redir_len - 1, &existing_size);
 					{
 						unsigned long k;
-						for (k = 0; k < terminal_output_buf_len && existing_size + k < sizeof(existing); k++)
+						for (k = 0; k < redir_len && existing_size + k < sizeof(existing); k++)
 							existing[existing_size + k] = (unsigned char)redir_buf[k];
 						fat32_write_file_path(full_redir, existing, existing_size + k);
 					}
 				}
 				else
 				{
-					fat32_write_file_path(full_redir, (const unsigned char *)redir_buf, terminal_output_buf_len);
+					fat32_write_file_path(full_redir, (const unsigned char *)redir_buf, redir_len);
 				}
 			}
 			else
@@ -21316,18 +21573,20 @@ static void run_command_single(void)
 				{
 					unsigned char existing[FS_MAX_FILE_SIZE];
 					unsigned long existing_size = 0;
-					fs_read_file(redir_file, existing, sizeof(existing) - terminal_output_buf_len - 1, &existing_size);
+					fs_read_file(redir_file, existing, sizeof(existing) - redir_len - 1, &existing_size);
 					{
 						unsigned long k;
-						for (k = 0; k < terminal_output_buf_len && existing_size + k < sizeof(existing); k++)
+						for (k = 0; k < redir_len && existing_size + k < sizeof(existing); k++)
 							existing[existing_size + k] = (unsigned char)redir_buf[k];
 						fs_write_file(redir_file, existing, existing_size + k);
 					}
 				}
 				else
 				{
-					fs_write_file(redir_file, (const unsigned char *)redir_buf, terminal_output_buf_len);
+					fs_write_file(redir_file, (const unsigned char *)redir_buf, redir_len);
 				}
+			}
+
 			}
 
 			input_length = 0; input_buffer[0] = '\0';
