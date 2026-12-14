@@ -139,8 +139,53 @@ static int terminal_output_capture = 0;
 static char *terminal_output_buf = (void *)0;
 static unsigned long terminal_output_buf_size = 0;
 static unsigned long terminal_output_buf_len = 0;
-/* Optional: colour of each captured character (used by GUI terminals) */
+/* Optional: colour of each captured character (used by GUI terminals).
+   Only written while terminal_output_buf is the buffer it was set up
+   with, and never past terminal_output_attr_size entries. */
 static unsigned char *terminal_output_attr_buf = (void *)0;
+static unsigned long terminal_output_attr_size = 0;
+
+/* Full output-capture state, so a nested capture (a pipe or redirect run
+   from a GUI terminal or script) can hand the outer capture back intact. */
+struct terminal_capture_state
+{
+	int capture;
+	char *buf;
+	unsigned long size;
+	unsigned long len;
+	unsigned char *attr_buf;
+	unsigned long attr_size;
+};
+
+static void terminal_capture_push(struct terminal_capture_state *saved, char *buf, unsigned long size)
+{
+	saved->capture = terminal_output_capture;
+	saved->buf = terminal_output_buf;
+	saved->size = terminal_output_buf_size;
+	saved->len = terminal_output_buf_len;
+	saved->attr_buf = terminal_output_attr_buf;
+	saved->attr_size = terminal_output_attr_size;
+	terminal_output_capture = 1;
+	terminal_output_buf = buf;
+	terminal_output_buf_size = size;
+	terminal_output_buf_len = 0;
+	terminal_output_attr_buf = (void *)0; /* nested captures keep no colours */
+	terminal_output_attr_size = 0;
+	if (buf != (void *)0 && size > 0) buf[0] = '\0';
+}
+
+/* Restores the outer capture and returns how many bytes the inner one got. */
+static unsigned long terminal_capture_pop(const struct terminal_capture_state *saved)
+{
+	unsigned long n = terminal_output_buf_len;
+	terminal_output_capture = saved->capture;
+	terminal_output_buf = saved->buf;
+	terminal_output_buf_size = saved->size;
+	terminal_output_buf_len = saved->len;
+	terminal_output_attr_buf = saved->attr_buf;
+	terminal_output_attr_size = saved->attr_size;
+	return n;
+}
 
 /* Pipe stdin: set when the right-side of a pipe is running */
 static const char *pipe_stdin_buf = (void *)0;
@@ -1407,7 +1452,7 @@ static void terminal_putc(char c)
 	{
 		if (terminal_output_buf_len + 1 < terminal_output_buf_size)
 		{
-			if (terminal_output_attr_buf != (void *)0)
+			if (terminal_output_attr_buf != (void *)0 && terminal_output_buf_len < terminal_output_attr_size)
 				terminal_output_attr_buf[terminal_output_buf_len] = screen_get_color();
 			terminal_output_buf[terminal_output_buf_len++] = c;
 			terminal_output_buf[terminal_output_buf_len] = '\0';
@@ -1472,6 +1517,7 @@ void terminal_panic_prepare(void)
 	terminal_output_buf = (void *)0;
 	terminal_output_buf_len = 0;
 	terminal_output_attr_buf = (void *)0;
+	terminal_output_attr_size = 0;
 	screen_panic_reset();
 }
 
@@ -14588,12 +14634,14 @@ static void gui_event_loop(void)
 								terminal_output_buf_size = sizeof(gui_capture_buf);
 								terminal_output_buf_len = 0;
 								terminal_output_attr_buf = gui_capture_attrs;
+								terminal_output_attr_size = sizeof(gui_capture_attrs);
 								screen_set_color(terminal_text_color);
 								suppress_prompt = 1;
 								run_command_dispatch();
 								suppress_prompt = 0;
 								terminal_output_capture = 0;
 								terminal_output_attr_buf = (void *)0;
+								terminal_output_attr_size = 0;
 								screen_set_color(terminal_text_color);
 								/* Commands like 'color text' or 'theme' change the default
 								   text colour: recolour what is already in the window so
@@ -14610,7 +14658,8 @@ static void gui_event_loop(void)
 								{
 									unsigned long oi;
 									for (oi = 0; oi < terminal_output_buf_len; oi++)
-										gui_win_putc_attr(cmd_widx, terminal_output_buf[oi], gui_capture_attrs[oi]);
+										gui_win_putc_attr(cmd_widx, terminal_output_buf[oi],
+											oi < sizeof(gui_capture_attrs) ? gui_capture_attrs[oi] : terminal_text_color);
 								}
 								terminal_output_buf = (void *)0;
 								terminal_output_buf_len = 0;
@@ -21356,20 +21405,17 @@ static void run_command_single(void)
 			right_cmd[ri] = '\0';
 
 			/* Run left command with output capture */
-			terminal_output_capture = 1;
-			terminal_output_buf = pipe_buf;
-			terminal_output_buf_size = sizeof(pipe_buf);
-			terminal_output_buf_len = 0;
-			pipe_buf[0] = '\0';
+			{
+				struct terminal_capture_state outer_cap;
+				unsigned long pipe_len;
+				terminal_capture_push(&outer_cap, pipe_buf, sizeof(pipe_buf));
+				run_command_dispatch();
+				pipe_len = terminal_capture_pop(&outer_cap);
 
-			run_command_dispatch();
-
-			terminal_output_capture = 0;
-			terminal_output_buf = (void *)0;
-
-			/* Make captured output available as pipe stdin */
-			pipe_stdin_buf = pipe_buf;
-			pipe_stdin_len = terminal_output_buf_len;
+				/* Make captured output available as pipe stdin */
+				pipe_stdin_buf = pipe_buf;
+				pipe_stdin_len = pipe_len;
+			}
 
 			/* Set up right command — may contain further pipes */
 			for (pi = 0; right_cmd[pi] && pi + 1 < sizeof(input_buffer); pi++)
@@ -21411,20 +21457,17 @@ static void run_command_single(void)
 					right2[r2i] = '\0';
 
 					/* Run the current middle command with capture */
-					terminal_output_capture = 1;
-					terminal_output_buf = pipe_buf2;
-					terminal_output_buf_size = sizeof(pipe_buf2);
-					terminal_output_buf_len = 0;
-					pipe_buf2[0] = '\0';
+					{
+						struct terminal_capture_state outer_cap2;
+						unsigned long pipe_len2;
+						terminal_capture_push(&outer_cap2, pipe_buf2, sizeof(pipe_buf2));
+						run_command_dispatch();
+						pipe_len2 = terminal_capture_pop(&outer_cap2);
 
-					run_command_dispatch();
-
-					terminal_output_capture = 0;
-					terminal_output_buf = (void *)0;
-
-					/* Update pipe stdin with the new captured output */
-					pipe_stdin_buf = pipe_buf2;
-					pipe_stdin_len = terminal_output_buf_len;
+						/* Update pipe stdin with the new captured output */
+						pipe_stdin_buf = pipe_buf2;
+						pipe_stdin_len = pipe_len2;
+					}
 
 					/* Set up the final (or next) command */
 					for (pi2 = 0; right2[pi2] && pi2 + 1 < sizeof(input_buffer); pi2++)
@@ -21475,16 +21518,12 @@ static void run_command_single(void)
 			}
 
 			/* Run command with output capture */
-			terminal_output_capture = 1;
-			terminal_output_buf = redir_buf;
-			terminal_output_buf_size = sizeof(redir_buf);
-			terminal_output_buf_len = 0;
-			redir_buf[0] = '\0';
-
+			{
+			struct terminal_capture_state outer_cap;
+			unsigned long redir_len;
+			terminal_capture_push(&outer_cap, redir_buf, sizeof(redir_buf));
 			run_command_dispatch();
-
-			terminal_output_capture = 0;
-			terminal_output_buf = (void *)0;
+			redir_len = terminal_capture_pop(&outer_cap);
 
 			/* Write captured output to file */
 			if (fat_mode_active())
@@ -21498,17 +21537,17 @@ static void run_command_single(void)
 				{
 					unsigned char existing[FS_MAX_FILE_SIZE];
 					unsigned long existing_size = 0;
-					fat32_read_file_path(full_redir, existing, sizeof(existing) - terminal_output_buf_len - 1, &existing_size);
+					fat32_read_file_path(full_redir, existing, sizeof(existing) - redir_len - 1, &existing_size);
 					{
 						unsigned long k;
-						for (k = 0; k < terminal_output_buf_len && existing_size + k < sizeof(existing); k++)
+						for (k = 0; k < redir_len && existing_size + k < sizeof(existing); k++)
 							existing[existing_size + k] = (unsigned char)redir_buf[k];
 						fat32_write_file_path(full_redir, existing, existing_size + k);
 					}
 				}
 				else
 				{
-					fat32_write_file_path(full_redir, (const unsigned char *)redir_buf, terminal_output_buf_len);
+					fat32_write_file_path(full_redir, (const unsigned char *)redir_buf, redir_len);
 				}
 			}
 			else
@@ -21517,18 +21556,20 @@ static void run_command_single(void)
 				{
 					unsigned char existing[FS_MAX_FILE_SIZE];
 					unsigned long existing_size = 0;
-					fs_read_file(redir_file, existing, sizeof(existing) - terminal_output_buf_len - 1, &existing_size);
+					fs_read_file(redir_file, existing, sizeof(existing) - redir_len - 1, &existing_size);
 					{
 						unsigned long k;
-						for (k = 0; k < terminal_output_buf_len && existing_size + k < sizeof(existing); k++)
+						for (k = 0; k < redir_len && existing_size + k < sizeof(existing); k++)
 							existing[existing_size + k] = (unsigned char)redir_buf[k];
 						fs_write_file(redir_file, existing, existing_size + k);
 					}
 				}
 				else
 				{
-					fs_write_file(redir_file, (const unsigned char *)redir_buf, terminal_output_buf_len);
+					fs_write_file(redir_file, (const unsigned char *)redir_buf, redir_len);
 				}
+			}
+
 			}
 
 			input_length = 0; input_buffer[0] = '\0';
