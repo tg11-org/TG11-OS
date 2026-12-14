@@ -60,5 +60,7 @@ void screen_fb_set_text_suppressed(int on);
 void screen_fb_redraw_text(void);
 /* Called by the panic handlers so their text is always visible. */
 void screen_panic_reset(void);
+/* Undo screen_panic_reset() after a fault the system recovers from. */
+void screen_panic_restore(void);
 
 #endif

@@ -1199,12 +1199,27 @@ void screen_fb_redraw_text(void)
 	if (backend == SCREEN_BACKEND_FB) fb_redraw_all();
 }
 
+static int fb_panic_saved_suppressed = 0;
+static int fb_panic_saved_depth = 0;
+
 void screen_panic_reset(void)
 {
 	/* A fault can land in the middle of a GUI frame: drop the batch so
-	   the panic text reaches the screen, and let text draw again. */
+	   the panic text reaches the screen, and let text draw again. The
+	   old state is kept for screen_panic_restore(). */
+	fb_panic_saved_suppressed = fb_text_suppressed;
+	fb_panic_saved_depth = fb_batch_depth;
 	fb_text_suppressed = 0;
 	fb_batch_depth = 0;
+	fb_dirty = 0;
+}
+
+void screen_panic_restore(void)
+{
+	/* Back to the state before a recoverable (user program) fault. The
+	   caller that owned the frame redraws and ends it as usual. */
+	fb_text_suppressed = fb_panic_saved_suppressed;
+	fb_batch_depth = fb_panic_saved_depth;
 	fb_dirty = 0;
 }
 

@@ -1511,14 +1511,31 @@ void terminal_write_line(const char *str)
 	terminal_putc('\n');
 }
 
+static struct terminal_capture_state terminal_panic_saved_capture;
+static unsigned char terminal_panic_saved_color = 0x0F;
+
 void terminal_panic_prepare(void)
 {
+	terminal_panic_saved_capture.capture = terminal_output_capture;
+	terminal_panic_saved_capture.buf = terminal_output_buf;
+	terminal_panic_saved_capture.size = terminal_output_buf_size;
+	terminal_panic_saved_capture.len = terminal_output_buf_len;
+	terminal_panic_saved_capture.attr_buf = terminal_output_attr_buf;
+	terminal_panic_saved_capture.attr_size = terminal_output_attr_size;
+	terminal_panic_saved_color = screen_get_color();
 	terminal_output_capture = 0;
 	terminal_output_buf = (void *)0;
 	terminal_output_buf_len = 0;
 	terminal_output_attr_buf = (void *)0;
 	terminal_output_attr_size = 0;
 	screen_panic_reset();
+}
+
+void terminal_panic_restore(void)
+{
+	(void)terminal_capture_pop(&terminal_panic_saved_capture);
+	screen_set_color(terminal_panic_saved_color);
+	screen_panic_restore();
 }
 
 /* ================================================================== */

@@ -914,6 +914,9 @@ void exception_handler(struct exception_frame *frame)
 		terminal_write("F11 (or R) reboots, F12 (or P) powers down, Enter returns.\n");
 		terminal_write("====================================\n");
 		panic_wait_for_keys(1);
+		/* Going back to the command that ran the program: give it back
+		   its output capture and GUI drawing state. */
+		terminal_panic_restore();
 		arch_enable_interrupts();
 		task_user_fault_exit();
 		/* task_user_fault_exit() does not return */
