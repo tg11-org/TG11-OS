@@ -1039,7 +1039,7 @@ static const struct manual_entry manual_entries[] = {
 	{"udpsend", "send a UDP datagram", "udpsend <ip> <port> <message>", "Sends a text message as a UDP datagram to the specified IP and port.", "udpsend 10.0.2.2 9999 hello", "ping netinfo", "network udp send packet datagram"},
 	{"dhcp", "obtain an IP lease via DHCP", "dhcp", "Broadcasts a DHCP Discover, waits for an Offer, sends a Request, and applies the Ack. Updates IP, gateway, netmask, and DNS server.", "dhcp", "netinfo nslookup", "network dhcp ip lease address automatic"},
 	{"nslookup", "resolve a hostname via DNS", "nslookup <hostname>", "Sends a DNS A-record query to the configured DNS server and displays the resolved IPv4 address.", "nslookup example.com", "dhcp wget", "network dns resolve hostname address"},
-	{"wget", "make an HTTP GET request via TCP", "wget <ip> <port> [path]", "Opens a TCP connection to ip:port, sends an HTTP/1.0 GET request for the specified path, receives and displays the response.", "wget 10.0.2.2 80 /\nwget 93.184.216.34 80 /index.html", "nslookup dhcp", "network tcp http get request web"},
+	{"wget", "make an HTTP GET request via TCP", "wget <host>[:port][/path]\nwget <host> <port> [path]", "Opens a TCP connection to a host name or IP address, sends an HTTP/1.0 GET request, and displays the whole response. https is not supported.", "wget example.com\nwget 10.0.2.2:8000/index.html\nwget 10.0.2.2 80 /", "nslookup dhcp", "network tcp http get request web"},
 	{"date", "show the current date and time", "date", "Reads the CMOS real-time clock and displays the current date in a human-readable format.", "date", "uptime ticks", "rtc clock time calendar cmos"},
 	{"uptime", "show system uptime", "uptime", "Displays how long the system has been running since boot, based on the kernel tick counter.", "uptime", "date ticks", "time boot running duration"},
 	{"jobs", "list background jobs", "jobs", "Displays all currently active background jobs launched with the & operator.", "jobs", "taskkill tasks", "background process list running"},
@@ -19937,96 +19937,140 @@ static void cmd_nslookup(const char *args)
 	}
 }
 
+/* Append text to a request, keeping room for the terminator.
+   Returns the new length, or -1 when it does not fit. */
+static int http_append(char *buf, int len, int cap, const char *text)
+{
+	if (len < 0) return -1;
+	while (*text)
+	{
+		if (len + 1 >= cap) return -1;
+		buf[len++] = *text++;
+	}
+	buf[len] = '\0';
+	return len;
+}
+
 static void cmd_wget(const char *args)
 {
-	/* wget <ip> <port> <path>  — basic HTTP GET via TCP */
+	/* wget <url>  or  wget <host> <port> [path]  — HTTP GET, shown as text */
+	static const char usage[] = "Usage: wget <host>[:port][/path]  or  wget <host> <port> [path]";
 	unsigned char dst[4];
-	char ip_str[16], n_buf[16];
-	unsigned long port = 0;
-	int i = 0, j, conn;
+	char host[128], ip_str[16], n_buf[24];
+	unsigned long port = 80;
+	unsigned long total_recv = 0;
+	const char *path = "/";
+	int i = 0, j = 0, conn, bytes, has_port = 0;
 	static char http_buf[1500];
-	static char recv_buf[NET_TCP_BUF_SIZE];
-	int total_recv = 0, bytes;
+	static char recv_buf[1024];
 
-	/* Parse: ip port [path] */
-	j = 0;
-	while (args[i] != '\0' && args[i] != ' ' && j + 1 < (int)sizeof(ip_str))
-		ip_str[j++] = args[i++];
-	ip_str[j] = '\0';
-	if (parse_ip(ip_str, dst) != 0) { terminal_write_line("Usage: wget <ip> <port> [path]"); return; }
+	if (string_starts_with(args, "http://")) i = 7;
+	else if (string_starts_with(args, "https://"))
+	{
+		terminal_write_line("wget: https is not supported yet, only http");
+		last_exit_code = 1;
+		return;
+	}
 
-	while (args[i] == ' ') i++;
-	while (args[i] >= '0' && args[i] <= '9')
-		port = port * 10 + (unsigned long)(args[i++] - '0');
-	if (port == 0 || port > 65535) { terminal_write_line("wget: bad port"); return; }
+	while (args[i] != '\0' && args[i] != ' ' && args[i] != ':' && args[i] != '/')
+	{
+		if (j + 1 >= (int)sizeof(host)) { terminal_write_line("wget: host name too long"); last_exit_code = 1; return; }
+		host[j++] = args[i++];
+	}
+	host[j] = '\0';
+	if (j == 0) { terminal_write_line(usage); last_exit_code = 1; return; }
 
-	while (args[i] == ' ') i++;
-	const char *path = (args[i] != '\0') ? &args[i] : "/";
+	if (args[i] == ':') { i++; has_port = 1; }
+	else if (args[i] == ' ')
+	{
+		while (args[i] == ' ') i++;
+		has_port = (args[i] >= '0' && args[i] <= '9');
+	}
+	if (has_port)
+	{
+		port = 0;
+		while (args[i] >= '0' && args[i] <= '9' && port <= 65535)
+			port = port * 10 + (unsigned long)(args[i++] - '0');
+		if (port == 0 || port > 65535) { terminal_write_line("wget: bad port"); last_exit_code = 1; return; }
+		while (args[i] == ' ') i++;
+	}
+	if (args[i] == '/') path = &args[i];
+	else if (args[i] != '\0') { terminal_write_line(usage); last_exit_code = 1; return; }
 
+	if (parse_ip(host, dst) != 0 && net_dns_resolve(host, dst) != 0)
+	{
+		terminal_write("wget: cannot find "); terminal_write_line(host);
+		last_exit_code = 1;
+		return;
+	}
+
+	uint_to_dec(port, n_buf, sizeof(n_buf));
+	j = http_append(http_buf, 0, sizeof(http_buf), "GET ");
+	j = http_append(http_buf, j, sizeof(http_buf), path);
+	j = http_append(http_buf, j, sizeof(http_buf), " HTTP/1.0\r\nHost: ");
+	j = http_append(http_buf, j, sizeof(http_buf), host);
+	if (port != 80)
+	{
+		j = http_append(http_buf, j, sizeof(http_buf), ":");
+		j = http_append(http_buf, j, sizeof(http_buf), n_buf);
+	}
+	j = http_append(http_buf, j, sizeof(http_buf), "\r\nConnection: close\r\n\r\n");
+	if (j < 0) { terminal_write_line("wget: path too long"); last_exit_code = 1; return; }
+
+	format_ip(dst, ip_str, sizeof(ip_str));
 	terminal_write("Connecting to "); terminal_write(ip_str);
-	terminal_write(":"); uint_to_dec(port, n_buf, sizeof(n_buf)); terminal_write(n_buf);
+	terminal_write(":"); terminal_write(n_buf);
 	terminal_write_line("...");
 
 	conn = net_tcp_connect(dst, (unsigned short)port);
 	if (conn < 0)
 	{
 		terminal_write_line("wget: connection failed");
+		last_exit_code = 1;
 		return;
 	}
 	terminal_write_line("Connected. Sending HTTP GET...");
-
-	/* Build HTTP/1.0 GET request */
-	j = 0;
-	{
-		const char *prefix = "GET ";
-		int k = 0;
-		while (prefix[k]) http_buf[j++] = prefix[k++];
-	}
-	{
-		int k = 0;
-		while (path[k] && j < (int)sizeof(http_buf) - 40) http_buf[j++] = path[k++];
-	}
-	{
-		const char *suffix = " HTTP/1.0\r\nHost: ";
-		int k = 0;
-		while (suffix[k]) http_buf[j++] = suffix[k++];
-	}
-	{
-		int k = 0;
-		while (ip_str[k]) http_buf[j++] = ip_str[k++];
-	}
-	{
-		const char *end = "\r\nConnection: close\r\n\r\n";
-		int k = 0;
-		while (end[k]) http_buf[j++] = end[k++];
-	}
 
 	if (net_tcp_send(conn, http_buf, (unsigned long)j) != 0)
 	{
 		terminal_write_line("wget: send failed");
 		net_tcp_close(conn);
+		last_exit_code = 1;
 		return;
 	}
 
-	/* Receive response */
-	while (total_recv < (int)sizeof(recv_buf) - 1)
+	/* Show the response while it arrives, however long it is */
+	terminal_write_line("---");
+	while ((bytes = net_tcp_recv(conn, recv_buf, sizeof(recv_buf), 1000)) > 0)
 	{
-		bytes = net_tcp_recv(conn, recv_buf + total_recv,
-		                     (unsigned long)(sizeof(recv_buf) - 1 - (unsigned long)total_recv), 300);
-		if (bytes <= 0) break;
-		total_recv += bytes;
+		for (i = 0; i < bytes; i++)
+		{
+			char c = recv_buf[i];
+			if (c == '\r') continue;
+			terminal_putc((c == '\n' || c == '\t' || (c >= 0x20 && c < 0x7F)) ? c : '.');
+		}
+		total_recv += (unsigned long)bytes;
+		terminal_poll_control_hotkeys();
+		if (terminal_cancel_requested)
+		{
+			net_tcp_close(conn);
+			terminal_write_line("");
+			terminal_write_line("wget: stopped");
+			last_exit_code = 1;
+			return;
+		}
 	}
-	recv_buf[total_recv] = '\0';
-
 	net_tcp_close(conn);
 
-	/* Display response */
-	uint_to_dec((unsigned long)total_recv, n_buf, sizeof(n_buf));
-	terminal_write("Received "); terminal_write(n_buf); terminal_write_line(" bytes:");
-	terminal_write_line("---");
-	terminal_write(recv_buf);
 	terminal_write_line("");
 	terminal_write_line("---");
+	uint_to_dec(total_recv, n_buf, sizeof(n_buf));
+	terminal_write("Received "); terminal_write(n_buf); terminal_write_line(" bytes");
+	if (bytes < 0)
+	{
+		terminal_write_line("wget: the connection broke off, the response may be incomplete");
+		last_exit_code = 1;
+	}
 }
 
 static void run_command_dispatch(void)

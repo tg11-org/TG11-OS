@@ -142,18 +142,19 @@ int  net_dns_resolve(const char *hostname, unsigned char ip_out[4]);
 /* ── TCP ───────────────────────────────────────────────────────── */
 
 #define NET_TCP_MAX_CONN 4
-#define NET_TCP_BUF_SIZE 4096
+#define NET_TCP_BUF_SIZE 16384 /* receive buffer of one connection */
 
 /* Open a TCP connection to dst_ip:dst_port.
  * Returns connection index (0..3) on success, -1 on failure. */
 int  net_tcp_connect(const unsigned char dst_ip[4], unsigned short dst_port);
 
-/* Send data on an open TCP connection.
- * Returns 0 on success, -1 on failure. */
+/* Send data on an open TCP connection and wait until it is confirmed.
+ * Lost packets are sent again. Returns 0 on success, -1 on failure. */
 int  net_tcp_send(int conn, const void *data, unsigned long len);
 
 /* Receive data from a TCP connection (blocking with timeout).
- * Returns bytes read (>0), 0 if connection closed, -1 on error. */
+ * Returns bytes read (>0), 0 once the remote has closed the connection and
+ * everything is read, -1 on a timeout or a broken connection. */
 int  net_tcp_recv(int conn, void *buf, unsigned long buf_size, unsigned long timeout_ticks);
 
 /* Close a TCP connection (sends FIN). */
