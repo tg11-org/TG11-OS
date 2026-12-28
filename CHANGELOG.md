@@ -2,7 +2,23 @@
 
 ## Unreleased
 
+### Added
+- Desktop: windows have a minimize button, and the taskbar works: clicking a window's button shows it, brings it to the front, or minimizes it when it is already active.
+- `display scale <show|auto|1|2|3>` enlarges text and desktop. `auto` (the default) doubles everything from 1600x900 on, so that 1080p is readable.
+- `wget` takes an address such as `example.com/page` or `http://10.0.2.2:8080/`, looks up names with DNS, and prints the whole response. The old form `wget <host> <port> [path]` still works. https is not supported.
+
+### Changed
+- The desktop moved from `kernel/terminal.c` to `kernel/gui.c`; what the two share is in `include/terminal_internal.h`.
+
 ### Fixed
+- TCP lost data: it confirmed bytes that did not fit into its 4 KB buffer. It now confirms only what it keeps, tells the sender how much room is left, sends lost packets again, and handles missing, repeated and damaged packets.
+- New tasks started with interrupts off, so the timer stood still while a shell command ran and timeouts in the network code never ended. Task switches can no longer be interrupted halfway.
+- Clicking a window brings it to the front, windows can no longer be moved behind the taskbar, long titles stay inside their buttons, new windows do not open exactly over others, and closing a window gives the keyboard to the next visible one.
+- Window contents no longer draw outside a window that was made smaller, and the prompt stays visible.
+- Opening Paint again shows the open picture instead of wiping it.
+- The taskbar clock follows US daylight saving time instead of always using UTC-4.
+- GUI terminals show up to 32 KB of output from one command instead of 4 KB.
+- A USB keyboard is no longer used as a mouse.
 - Framebuffer flashing: drawing now goes to a back buffer in RAM and reaches the screen in one copy per GUI frame, so the desktop no longer shows half-drawn windows. Text-mode scrolling moves pixels instead of redrawing every cell.
 - Text console output (theme, display, clear and similar commands) no longer paints over the GUI desktop.
 - GUI terminal: `color text` and `theme` recolour the window straight away, and command output keeps its colours (for example `color preview`).

@@ -567,7 +567,7 @@ static void print_help_basic(void)
 	terminal_write_line("  color text <0xNN>    - Set text color attr byte");
 	terminal_write_line("  color prompt <0xNN>  - Set prompt color attr byte");
 	terminal_write_line("  serial [on|off|show|compact <on|off>|rxecho <on|off>] - Serial options");
-	terminal_write_line("  display [show|vga25|vga50|fb|mode <show|list|1080p|900p|768p|720p|WIDTHxHEIGHT[xBPP]>|cursor <show|underline|block|bar>] - Switch display mode");
+	terminal_write_line("  display [show|vga25|vga50|fb|mode <show|list|1080p|900p|768p|720p|WIDTHxHEIGHT[xBPP]>|scale <show|auto|1|2|3>|cursor <show|underline|block|bar>] - Switch display mode");
 	terminal_write_line("  fbfont [show|list|style <classic|blocky>|size <small|normal|large>|reset|glyph <ch> <r0..r6>|save <name>|load <name>] - FB font");
 	terminal_write_line("  theme <name>         - Apply system theme from /themes");
 	terminal_write_line("  themes [list]        - List system themes");
@@ -17316,6 +17316,10 @@ void run_command_dispatch(void)
 	else if (string_starts_with(input_buffer, "wget "))
 	{
 		cmd_wget(input_buffer + 5);
+	}
+	else if (string_equals(input_buffer, "wget"))
+	{
+		cmd_wget("");
 	}
 	else if (string_equals(input_buffer, "reboot"))
 	{
