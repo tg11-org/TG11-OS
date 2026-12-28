@@ -557,7 +557,7 @@ static int parse_config_for_hid(unsigned char *buf, int total_len,
 			iface_num      = buf[pos + 2];
 			iface_protocol = bProto;
 			/* HID class = 3, subclass 1 = boot, protocol 2 = mouse */
-			if (bClass == 3) /* HID class */
+			if (bClass == 3 && bProto != 1) /* HID class, but not a keyboard */
 			{
 				found_hid_iface = 1;
 				(void)bSubClass; /* could check ==1 for boot interface */

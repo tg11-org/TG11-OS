@@ -371,6 +371,7 @@ struct gui_window {
 	int w, h;              /* pixel size (total including decorations) */
 	int visible;
 	int minimized;
+	int order;             /* when it was opened: its place in the taskbar */
 	int wtype;             /* GUI_WTYPE_TERMINAL, _PAINT, _EDITOR */
 	char title[32];
 	/* Terminal/Editor text buffer for this window */
@@ -407,6 +408,7 @@ static int gui_active = 0;
 static struct gui_window gui_windows[GUI_MAX_WINDOWS];
 static int gui_window_count = 0;
 static int gui_focused = -1;
+static int gui_next_order = 0;
 
 /* Start menu state */
 static int gui_start_menu_open = 0;
@@ -946,7 +948,7 @@ static const struct manual_entry manual_entries[] = {
 	{"charmap", "list the CP437 alias escapes supported by echo", "charmap", "Shows the named escape aliases that expand into box-drawing and symbol characters.", "charmap", "echo glyph", "cp437 aliases symbols"},
 	{"color", "inspect or change terminal colors", "color show\ncolor preview [text|prompt]\ncolor text <0xNN>\ncolor prompt <0xNN>", "The terminal uses classic VGA attribute bytes for text and prompt coloring in both VGA and framebuffer modes.", "color show\ncolor text 0x1F", "echo serial", "palette attribute vga framebuffer"},
 	{"serial", "configure serial mirroring and compact output", "serial [on|off|show|compact <on|off>|rxecho <on|off>]", "Controls whether terminal output is mirrored to COM1 and whether repeated spaces are compacted for easier reading in serial logs.", "serial show\nserial compact on", "echo display", "com1 mirror debug logging"},
-	{"display", "inspect or switch display modes", "display show\ndisplay vga25|vga50|fb\ndisplay mode <show|list|1080p|900p|768p|720p|WIDTHxHEIGHT[xBPP]>\ndisplay cursor <show|underline|block|bar>", "Switch between VGA text modes and framebuffer output, select explicit framebuffer resolutions, and choose cursor shape.", "display show\ndisplay fb\ndisplay mode 1280x720x32", "fbfont color", "video framebuffer vga mode cursor"},
+	{"display", "inspect or switch display modes", "display show\ndisplay vga25|vga50|fb\ndisplay mode <show|list|1080p|900p|768p|720p|WIDTHxHEIGHT[xBPP]>\ndisplay scale <show|auto|1|2|3>\ndisplay cursor <show|underline|block|bar>", "Switch between VGA text modes and framebuffer output, select explicit framebuffer resolutions, enlarge everything 2 or 3 times (auto does so from 1600x900), and choose cursor shape.", "display show\ndisplay fb\ndisplay mode 1280x720x32", "fbfont color", "video framebuffer vga mode cursor"},
 	{"fbfont", "inspect or customize the framebuffer font", "fbfont [show|list|style <classic|blocky>|size <small|normal|large>|reset|glyph <ch> <r0..r6>|save <name>|load <name>]", "Manage the built-in framebuffer font, patch glyph rows manually, and persist named font variants under /fonts.", "fbfont list\nfbfont size large\nfbfont save chunky", "display themes", "font framebuffer glyph editor"},
 	{"theme", "apply a system theme", "theme <name>", "Loads a theme from /themes and applies its terminal colors.", "theme ocean", "themes etheme ethemes", "theme palette colors"},
 	{"themes", "list available system themes", "themes [list]", "Enumerates the theme files stored in /themes.", "themes", "theme ethemes", "theme list palette"},
@@ -1086,7 +1088,7 @@ static const struct manual_entry manual_entries[] = {
 	{"strings", "extract printable strings", "strings [-n <len>] <file>", "Finds and prints sequences of printable characters (min 4 by default) in a file. Useful for inspecting binary files.", "strings /kernel.elf\nstrings -n 8 data.bin", "xxd hexdump", "binary printable text extract"},
 	{"rmdir", "remove empty directory", "rmdir <directory>", "Removes an empty directory. Fails if the directory contains any files or subdirectories.", "rmdir /mydir\nrmdir /tmp/empty", "mkdir rm", "directory remove delete empty folder"},
 	{"time", "time a command", "time <command>", "Measures how long a command takes to execute and displays elapsed wall-clock time.", "time ls\ntime sort -n data.txt", "watch ticks", "benchmark duration elapsed measure performance"},
-	{"gui", "start desktop GUI", "gui", "Launches a graphical desktop environment with a terminal window. Requires framebuffer mode. Use 'display fb' first if in text mode. Esc exits back to text mode.", "gui", "display", "desktop window mouse graphical interface"},
+	{"gui", "start desktop GUI", "gui", "Launches a graphical desktop environment with a terminal window. Requires framebuffer mode. Use 'display fb' first if in text mode. Click a window in the taskbar to show or minimize it. Start > Exit GUI goes back to text mode.", "gui", "display", "desktop window mouse graphical interface"},
 	{"beep", "play a beep tone", "beep [freq] [duration_ms]", "Plays a PC speaker beep at the given frequency (default 800 Hz) for the given duration (default 200 ms).", "beep\nbeep 440 500\nbeep 1000 100", "play", "audio sound tone speaker"},
 	{"play", "play a sequence of notes", "play <notes>", "Plays a sequence of musical notes on the PC speaker. Each note: letter[#][octave][/duration_ms]. Use R for rests. Ctrl+C to cancel.", "play C4 D4 E4 F4 G4 A4 B4 C5\nplay C4/500 E4/500 G4/500 C5/1000\nplay C#4 E4 G#4", "beep", "audio music speaker tone melody"}
 };
@@ -11706,9 +11708,35 @@ static void gui_draw_desktop(void)
 	screen_fb_fill_rect(0, sh - GUI_TASKBAR_H, sw, 1, 0x444444);
 }
 
+/* Day of the week of a date, 0 = Sunday */
+static int gui_weekday(int year, int mon, int day)
+{
+	static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+	if (mon < 3) year--;
+	return (year + year / 4 - year / 100 + year / 400 + t[mon - 1] + day) % 7;
+}
+
+/* Hours that US Eastern time is behind UTC: 4 in summer, from the second
+   Sunday of March 07:00 UTC to the first Sunday of November 06:00 UTC,
+   and 5 in winter. */
+static int gui_eastern_offset(int year, int mon, int day, int hr)
+{
+	int sunday;
+	if (mon < 3 || mon > 11) return 5;
+	if (mon > 3 && mon < 11) return 4;
+	sunday = 1 + (7 - gui_weekday(year, mon, 1)) % 7; /* the first one */
+	if (mon == 3)
+	{
+		sunday += 7;
+		return (day > sunday || (day == sunday && hr >= 7)) ? 4 : 5;
+	}
+	return (day < sunday || (day == sunday && hr < 6)) ? 4 : 5;
+}
+
 static void gui_draw_taskbar_clock(void)
 {
-	unsigned char sec, min, hr, status_b;
+	int sec, min, hr, day, mon, yr, pm;
+	unsigned char status_b;
 	char tbuf[16];
 	unsigned int sw = screen_fb_width();
 	unsigned int sh = screen_fb_height();
@@ -11717,22 +11745,26 @@ static void gui_draw_taskbar_clock(void)
 	sec = rtc_read(0x00);
 	min = rtc_read(0x02);
 	hr  = rtc_read(0x04);
+	day = rtc_read(0x07);
+	mon = rtc_read(0x08);
+	yr  = rtc_read(0x09);
 	status_b = rtc_read(0x0B);
+	pm = hr & 0x80;
+	hr &= 0x7F;
 	if (!(status_b & 0x04))
 	{
-		sec = (unsigned char)bcd_to_bin(sec);
-		min = (unsigned char)bcd_to_bin(min);
-		hr  = (unsigned char)bcd_to_bin(hr & 0x7F);
+		sec = bcd_to_bin((unsigned char)sec);
+		min = bcd_to_bin((unsigned char)min);
+		hr  = bcd_to_bin((unsigned char)hr);
+		day = bcd_to_bin((unsigned char)day);
+		mon = bcd_to_bin((unsigned char)mon);
+		yr  = bcd_to_bin((unsigned char)yr);
 	}
-	if (!(status_b & 0x02) && (rtc_read(0x04) & 0x80))
-		hr = (unsigned char)((hr + 12) % 24);
+	if (!(status_b & 0x02)) hr = hr % 12 + (pm ? 12 : 0);
+	if (mon < 1 || mon > 12) mon = 1;
 
-	/* Apply timezone offset: UTC → EST/EDT (UTC-4) */
-	{
-		int h = (int)hr - 4;
-		if (h < 0) h += 24;
-		hr = (unsigned char)h;
-	}
+	/* The hardware clock runs in UTC, the taskbar shows US Eastern time */
+	hr = (hr + 24 - gui_eastern_offset(2000 + yr, mon, day, hr)) % 24;
 
 	tbuf[0] = (char)('0' + hr / 10);
 	tbuf[1] = (char)('0' + hr % 10);
@@ -11753,6 +11785,48 @@ static void gui_draw_taskbar_clock(void)
 	}
 }
 
+#define GUI_TASKBAR_FIRST_X  70  /* right of the Start button */
+#define GUI_TASKBAR_CLOCK_W  92
+#define GUI_TASKBAR_BUTTON_W 140 /* less when many windows are open */
+
+/* Index of the window at a position of the taskbar, or -1. Clicking a window
+   changes the drawing order (gui_windows), but not its taskbar position. */
+static int gui_taskbar_window(int pos)
+{
+	int i, k, smaller;
+	for (i = 0; i < gui_window_count; i++)
+	{
+		smaller = 0;
+		for (k = 0; k < gui_window_count; k++)
+			if (gui_windows[k].order < gui_windows[i].order) smaller++;
+		if (smaller == pos) return i;
+	}
+	return -1;
+}
+
+static void gui_taskbar_button(int pos, int *x, int *w)
+{
+	int space = (int)screen_fb_width() - GUI_TASKBAR_FIRST_X - GUI_TASKBAR_CLOCK_W;
+	int each = GUI_TASKBAR_BUTTON_W + 4;
+	if (gui_window_count > 0 && each * gui_window_count > space) each = space / gui_window_count;
+	*x = GUI_TASKBAR_FIRST_X + pos * each;
+	*w = each - 4;
+}
+
+/* Index of the window whose taskbar button is at a point, or -1 */
+static int gui_taskbar_hit(int px, int py)
+{
+	int i, x, w;
+	int by = (int)screen_fb_height() - GUI_TASKBAR_H;
+	if (py < by) return -1;
+	for (i = 0; i < gui_window_count; i++)
+	{
+		gui_taskbar_button(i, &x, &w);
+		if (px >= x && px < x + w) return gui_taskbar_window(i);
+	}
+	return -1;
+}
+
 static void gui_draw_taskbar_items(void)
 {
 	int i;
@@ -11760,28 +11834,28 @@ static void gui_draw_taskbar_items(void)
 	unsigned int bx = 6;
 	unsigned int by = sh - GUI_TASKBAR_H + 4;
 	unsigned int bh = GUI_TASKBAR_H - 8;
-	unsigned int fw = screen_fb_font_w();
 
 	/* Start button */
 	screen_fb_fill_rect(bx, by, 56, bh, GUI_COL_START_BG);
 	screen_fb_draw_string(bx + 8, by + (bh - screen_fb_cell_h()) / 2, "Start", GUI_COL_START_FG, GUI_COL_START_BG);
-	bx += 64;
 
-	/* Window buttons */
+	/* Window buttons, in the order in which the windows were opened */
 	for (i = 0; i < gui_window_count; i++)
 	{
-		if (!gui_windows[i].visible) continue;
-		{
-			unsigned int bw = (unsigned int)(string_length(gui_windows[i].title) * (int)fw) + 16;
-			if (bw < 60) bw = 60;
-			if (bw > 160) bw = 160;
-			{
-				unsigned int bg = (i == gui_focused) ? 0x3A3A5E : 0x2A2A3E;
-				screen_fb_fill_rect(bx, by, bw, bh, bg);
-				screen_fb_draw_string(bx + 8, by + (bh - screen_fb_cell_h()) / 2, gui_windows[i].title, GUI_COL_TASK_TEXT, bg);
-			}
-			bx += bw + 4;
-		}
+		int idx = gui_taskbar_window(i);
+		int x, w, active;
+		unsigned int bg;
+		if (idx < 0) break;
+		gui_taskbar_button(i, &x, &w);
+		active = (idx == gui_focused && !gui_windows[idx].minimized);
+		bg = active ? 0x3A3A5E : 0x2A2A3E;
+		screen_fb_fill_rect((unsigned int)x, by, (unsigned int)w, bh, bg);
+		if (active)
+			screen_fb_fill_rect((unsigned int)x, by + bh - 2, (unsigned int)w, 2, GUI_COL_TASK_TEXT);
+		screen_fb_set_clip(x + 4, (int)by, w - 8, (int)bh);
+		screen_fb_draw_string((unsigned int)(x + 8), by + (bh - screen_fb_cell_h()) / 2,
+			gui_windows[idx].title, gui_windows[idx].minimized ? 0x888888 : GUI_COL_TASK_TEXT, bg);
+		screen_fb_reset_clip();
 	}
 }
 
@@ -12004,9 +12078,20 @@ static void gui_draw_window(int idx)
 		unsigned int tb_color = (idx == gui_focused) ? GUI_COL_TITLEBAR : GUI_COL_TITLE_INAC;
 		screen_fb_fill_rect((unsigned int)(win->x + GUI_BORDER_W), (unsigned int)(win->y + GUI_BORDER_W),
 			(unsigned int)(win->w - GUI_BORDER_W * 2), GUI_TITLEBAR_H, tb_color);
+		screen_fb_set_clip(win->x + GUI_BORDER_W, win->y + GUI_BORDER_W,
+			win->w - GUI_BORDER_W * 2 - 44, GUI_TITLEBAR_H);
 		screen_fb_draw_string((unsigned int)(win->x + GUI_BORDER_W + 6),
 			(unsigned int)(win->y + GUI_BORDER_W + (GUI_TITLEBAR_H - fh) / 2),
 			win->title, GUI_COL_TITLE_TEXT, tb_color);
+		screen_fb_reset_clip();
+	}
+
+	/* Minimize button (left of the close button) */
+	{
+		unsigned int mbx = (unsigned int)(win->x + win->w - GUI_BORDER_W - 40);
+		unsigned int mby = (unsigned int)(win->y + GUI_BORDER_W + 2);
+		screen_fb_fill_rect(mbx, mby, 18, 18, GUI_COL_BORDER);
+		screen_fb_fill_rect(mbx + 5, mby + 12, 8, 2, GUI_COL_TITLE_TEXT);
 	}
 
 	/* Close button (right side of title bar) */
@@ -12022,6 +12107,7 @@ static void gui_draw_window(int idx)
 	cy = win->y + GUI_BORDER_W + GUI_TITLEBAR_H;
 	cw = win->w - GUI_BORDER_W * 2;
 	ch = win->h - GUI_BORDER_W * 2 - GUI_TITLEBAR_H;
+	screen_fb_set_clip(cx, cy, cw, ch); /* nothing leaves a small window */
 
 	if (win->wtype == GUI_WTYPE_PAINT)
 	{
@@ -12400,8 +12486,13 @@ static void gui_draw_window(int idx)
 		/* Terminal window — original rendering */
 		screen_fb_fill_rect((unsigned int)cx, (unsigned int)cy, (unsigned int)cw, (unsigned int)ch, GUI_COL_WINBG);
 
+		/* A window that is too low for all rows shows the last ones, so that
+		   the prompt stays visible. */
+		int first = win->text_row + 1 - ch / (int)fh;
+		if (first < 0) first = 0;
+
 		/* Render terminal text */
-		for (r = 0; r < win->text_rows; r++)
+		for (r = first; r < win->text_rows; r++)
 		{
 			for (c = 0; c < win->text_cols; c++)
 			{
@@ -12423,7 +12514,7 @@ static void gui_draw_window(int idx)
 					bg = pal[(attr >> 4) & 0x0F];
 					if (bg == 0x000000) bg = GUI_COL_WINBG;
 				}
-				screen_fb_draw_char((unsigned int)(cx + c * (int)fw), (unsigned int)(cy + r * (int)fh), ch_char, fg, bg);
+				screen_fb_draw_char((unsigned int)(cx + c * (int)fw), (unsigned int)(cy + (r - first) * (int)fh), ch_char, fg, bg);
 			}
 		}
 
@@ -12431,10 +12522,12 @@ static void gui_draw_window(int idx)
 		if (idx == gui_focused && win->text_row < win->text_rows && win->text_col < win->text_cols)
 		{
 			unsigned int cur_x = (unsigned int)(cx + win->text_col * (int)fw);
-			unsigned int cur_y = (unsigned int)(cy + win->text_row * (int)fh + (int)fh - 2);
+			unsigned int cur_y = (unsigned int)(cy + (win->text_row - first) * (int)fh + (int)fh - 2);
 			screen_fb_fill_rect(cur_x, cur_y, fw, 2, 0xCCCCCC);
 		}
 	}
+
+	screen_fb_reset_clip();
 
 	/* Resize grip (bottom-right corner triangle) */
 	{
@@ -12461,6 +12554,73 @@ static void gui_redraw_all(void)
 	if (gui_start_menu_open)
 		gui_draw_start_menu();
 	gui_draw_cursor(gui_mouse_x, gui_mouse_y);
+}
+
+/* Keep a window on the screen and above the taskbar. */
+static void gui_keep_on_desktop(struct gui_window *win)
+{
+	int sw = (int)screen_fb_width();
+	int desk_h = (int)screen_fb_height() - GUI_TASKBAR_H;
+	if (win->w > sw) win->w = sw;
+	if (win->h > desk_h) win->h = desk_h;
+	if (win->x + win->w > sw) win->x = sw - win->w;
+	if (win->y + win->h > desk_h) win->y = desk_h - win->h;
+	if (win->x < 0) win->x = 0;
+	if (win->y < 0) win->y = 0;
+}
+
+/* Add the window that was filled in at gui_windows[gui_window_count] on top
+   of the others. Returns its index. */
+static int gui_add_window(struct gui_window *win)
+{
+	int i, tries;
+	win->order = gui_next_order++;
+	gui_keep_on_desktop(win);
+	/* Not exactly over another window, which would hide that one */
+	for (tries = 0; tries < 2 * GUI_MAX_WINDOWS; tries++)
+	{
+		int x = win->x, y = win->y;
+		for (i = 0; i < gui_window_count; i++)
+			if (!gui_windows[i].minimized && gui_windows[i].x == x && gui_windows[i].y == y) break;
+		if (i == gui_window_count) break;
+		win->x += 24;
+		win->y += 24;
+		gui_keep_on_desktop(win);
+		/* At the edge, go on from the other side */
+		if (win->x != x + 24) win->x = 0;
+		if (win->y != y + 24) win->y = 0;
+	}
+	gui_focused = gui_window_count;
+	gui_window_count++;
+	return gui_focused;
+}
+
+/* Put a window on top of the others and give it the keyboard. Windows are
+   drawn in the order of gui_windows, so its index changes: returns the new
+   one. */
+static int gui_raise_window(int widx)
+{
+	static struct gui_window moving;
+	int i;
+	if (widx < 0 || widx >= gui_window_count) return -1;
+	if (widx != gui_window_count - 1)
+	{
+		moving = gui_windows[widx];
+		for (i = widx; i < gui_window_count - 1; i++)
+			gui_windows[i] = gui_windows[i + 1];
+		gui_windows[gui_window_count - 1] = moving;
+	}
+	gui_focused = gui_window_count - 1;
+	gui_windows[gui_focused].minimized = 0;
+	return gui_focused;
+}
+
+/* Give the keyboard to the topmost window that is not minimized. */
+static void gui_focus_top(void)
+{
+	int i = gui_window_count - 1;
+	while (i >= 0 && gui_windows[i].minimized) i--;
+	gui_focused = i;
 }
 
 /* Create a terminal window centered on screen */
@@ -12507,9 +12667,7 @@ static int gui_create_terminal_window(void)
 		win->title[ti] = '\0';
 	}
 
-	gui_focused = gui_window_count;
-	gui_window_count++;
-	return gui_focused;
+	return gui_add_window(win);
 }
 
 /* ── Custom theme saving/loading ──────────────────────────────────── */
@@ -12679,7 +12837,11 @@ static int gui_create_paint_window(void)
 {
 	struct gui_window *win;
 	unsigned int sw, sh;
-	int ww, wh;
+	int ww, wh, i;
+
+	/* All Paint windows would share one picture, so show the open one */
+	for (i = 0; i < gui_window_count; i++)
+		if (gui_windows[i].wtype == GUI_WTYPE_PAINT) return gui_raise_window(i);
 
 	if (gui_window_count >= GUI_MAX_WINDOWS) return -1;
 
@@ -12724,9 +12886,7 @@ static int gui_create_paint_window(void)
 		win->title[ti] = '\0';
 	}
 
-	gui_focused = gui_window_count;
-	gui_window_count++;
-	return gui_focused;
+	return gui_add_window(win);
 }
 
 /* Create a Text Editor window */
@@ -12773,9 +12933,7 @@ static int gui_create_editor_window(void)
 		win->title[ti] = '\0';
 	}
 
-	gui_focused = gui_window_count;
-	gui_window_count++;
-	return gui_focused;
+	return gui_add_window(win);
 }
 
 /* ── Hex Editor ──────────────────────────────────────────────────── */
@@ -12831,9 +12989,7 @@ static int gui_create_hexedit_window(void)
 		win->title[ti] = '\0';
 	}
 
-	gui_focused = gui_window_count;
-	gui_window_count++;
-	return gui_focused;
+	return gui_add_window(win);
 }
 
 static void gui_hexedit_open_file(int widx, const char *path)
@@ -13019,9 +13175,7 @@ static int gui_create_explorer_window(void)
 
 	gui_explorer_refresh(win);
 
-	gui_focused = gui_window_count;
-	gui_window_count++;
-	return gui_focused;
+	return gui_add_window(win);
 }
 
 /* ── Editor file loading ─────────────────────────────────────────── */
@@ -13314,7 +13468,7 @@ static void gui_explorer_go_up(struct gui_window *win)
 	gui_explorer_refresh(win);
 }
 
-#define GUI_MENU_ITEM_H    28
+#define GUI_MENU_ITEM_H    26
 #define GUI_MENU_W        160
 #define GUI_MENU_ITEMS      8
 
@@ -13623,13 +13777,25 @@ static int gui_hit_close(int widx, int px, int py)
 	return (px >= cbx && px < cbx + 18 && py >= cby && py < cby + 18);
 }
 
+/* Check if click is on minimize button */
+static int gui_hit_minimize(int widx, int px, int py)
+{
+	struct gui_window *w;
+	int bx, by;
+	if (widx < 0 || widx >= gui_window_count) return 0;
+	w = &gui_windows[widx];
+	bx = w->x + w->w - GUI_BORDER_W - 40;
+	by = w->y + GUI_BORDER_W + 2;
+	return (px >= bx && px < bx + 18 && py >= by && py < by + 18);
+}
+
 /* Check if click is on title bar (for dragging) */
 static int gui_hit_titlebar(int widx, int px, int py)
 {
 	struct gui_window *w;
 	if (widx < 0 || widx >= gui_window_count) return 0;
 	w = &gui_windows[widx];
-	return (px >= w->x + GUI_BORDER_W && px < w->x + w->w - GUI_BORDER_W - 20 &&
+	return (px >= w->x + GUI_BORDER_W && px < w->x + w->w - GUI_BORDER_W - 40 &&
 	        py >= w->y + GUI_BORDER_W && py < w->y + GUI_BORDER_W + GUI_TITLEBAR_H);
 }
 
@@ -13653,7 +13819,9 @@ static void gui_close_window(int widx)
 	for (i = widx; i < gui_window_count - 1; i++)
 		gui_windows[i] = gui_windows[i + 1];
 	gui_window_count--;
-	if (gui_focused >= gui_window_count) gui_focused = gui_window_count - 1;
+	gui_drag_window = -1;
+	gui_resize_window = -1;
+	gui_focus_top();
 }
 
 /* The main GUI event loop — runs until user exits GUI mode */
@@ -13700,6 +13868,17 @@ static void gui_event_loop(void)
 		if (frame_open) screen_fb_end_frame();
 		screen_fb_begin_frame();
 		frame_open = 1;
+
+		/* A command such as 'display' can change the size of the screen */
+		if (sw != screen_fb_width() || sh != screen_fb_height())
+		{
+			int wi;
+			sw = screen_fb_width();
+			sh = screen_fb_height();
+			for (wi = 0; wi < gui_window_count; wi++) gui_keep_on_desktop(&gui_windows[wi]);
+			gui_cursor_saved = 0;
+			need_redraw = 1;
+		}
 
 		/* Poll mouse */
 		{
@@ -13752,11 +13931,7 @@ static void gui_event_loop(void)
 				struct gui_window *dw = &gui_windows[gui_drag_window];
 				dw->x = mx - gui_drag_ox;
 				dw->y = my - gui_drag_oy;
-				/* Clamp to screen */
-				if (dw->x < 0) dw->x = 0;
-				if (dw->y < 0) dw->y = 0;
-				if (dw->x + dw->w > (int)sw) dw->x = (int)sw - dw->w;
-				if (dw->y + dw->h > (int)sh) dw->y = (int)sh - dw->h;
+				gui_keep_on_desktop(dw);
 				dirty = 1;
 			}
 
@@ -13769,7 +13944,7 @@ static void gui_event_loop(void)
 				if (nw < GUI_MIN_WIN_W) nw = GUI_MIN_WIN_W;
 				if (nh < GUI_MIN_WIN_H) nh = GUI_MIN_WIN_H;
 				if (rw->x + nw > (int)sw) nw = (int)sw - rw->x;
-				if (rw->y + nh > (int)sh) nh = (int)sh - rw->y;
+				if (rw->y + nh > (int)sh - GUI_TASKBAR_H) nh = (int)sh - GUI_TASKBAR_H - rw->y;
 				rw->w = nw;
 				rw->h = nh;
 				dirty = 1;
@@ -13874,9 +14049,29 @@ static void gui_event_loop(void)
 					if (gui_start_menu_open) { gui_start_menu_open = 0; gui_theme_menu_open = 0; need_redraw = 1; }
 
 					int hit = gui_hit_test(mx, my);
-					if (hit >= 0)
+					int bar = gui_taskbar_hit(mx, my);
+					if (bar >= 0)
 					{
-						if (gui_hit_close(hit, mx, my))
+						/* Taskbar: show the window, or put away the active one */
+						if (bar == gui_focused)
+						{
+							gui_windows[bar].minimized = 1;
+							gui_focus_top();
+						}
+						else
+							gui_raise_window(bar);
+						need_redraw = 1;
+					}
+					else if (hit >= 0)
+					{
+						hit = gui_raise_window(hit);
+						if (gui_hit_minimize(hit, mx, my))
+						{
+							gui_windows[hit].minimized = 1;
+							gui_focus_top();
+							need_redraw = 1;
+						}
+						else if (gui_hit_close(hit, mx, my))
 						{
 							gui_close_window(hit);
 							/* Don't exit GUI when closing windows — use Start > Exit */
@@ -14155,7 +14350,7 @@ static void gui_event_loop(void)
 						gui_close_window(hit);
 					}
 					else
-						gui_focused = hit;
+						gui_raise_window(hit);
 					need_redraw = 1;
 				}
 				continue;
@@ -14583,6 +14778,7 @@ static void gui_event_loop(void)
 							{
 								gui_close_window(gui_focused);
 								need_redraw = 1;
+								continue; /* no prompt into the next window */
 							}
 							else if (string_equals(cmd, "clear") || string_equals(cmd, "cls"))
 							{
@@ -14644,8 +14840,8 @@ static void gui_event_loop(void)
 
 								unsigned char old_text_color = terminal_text_color;
 								int cmd_widx = gui_focused;
-								static char gui_capture_buf[4096];
-								static unsigned char gui_capture_attrs[4096];
+								static char gui_capture_buf[32768];
+								static unsigned char gui_capture_attrs[32768];
 								terminal_output_capture = 1;
 								terminal_output_buf = gui_capture_buf;
 								terminal_output_buf_size = sizeof(gui_capture_buf);
@@ -14761,6 +14957,7 @@ static void cmd_gui(const char *args)
 	gui_focused = -1;
 	gui_drag_window = -1;
 	gui_resize_window = -1;
+	gui_start_menu_open = 0;
 	gui_theme_menu_open = 0;
 	gui_paint_buf_owner = -1;
 
@@ -14788,7 +14985,7 @@ static void cmd_gui(const char *args)
 		if (widx >= 0)
 		{
 			gui_win_write_line(widx, "TG11-OS Desktop");
-			gui_win_write_line(widx, "Type commands. 'exit' to close window. Esc to leave GUI.");
+			gui_win_write_line(widx, "Type commands. 'exit' closes this window, Start > Exit GUI leaves.");
 			gui_win_write(widx, "> ");
 		}
 	}
@@ -14806,7 +15003,6 @@ static void cmd_gui(const char *args)
 	screen_fb_set_text_suppressed(0);
 	screen_clear();
 	terminal_write_line("Returned to text mode.");
-	terminal_prompt();
 }
 
 static void cmd_write(const char *args)
@@ -17983,6 +18179,27 @@ static void cmd_display(const char *args)
 		return;
 	}
 
+	if (string_equals(op, "scale"))
+	{
+		p = read_token(p, arg2, sizeof(arg2));
+		if (p != (void *)0 && arg2[0] != '\0' && !string_equals(arg2, "show"))
+		{
+			unsigned int scale;
+			if (string_equals(arg2, "auto")) scale = 0;
+			else if (arg2[0] >= '1' && arg2[0] <= '3' && arg2[1] == '\0') scale = (unsigned int)(arg2[0] - '0');
+			else { terminal_write_line("Usage: display scale <show|auto|1|2|3>"); return; }
+			if (!screen_fb_set_scale(scale))
+			{
+				terminal_write_line("display: the screen is too small for this scale");
+				return;
+			}
+		}
+		terminal_write("display: scale=");
+		terminal_putc((char)('0' + screen_fb_get_scale()));
+		terminal_putc('\n');
+		return;
+	}
+
 	if (string_equals(op, "cursor"))
 	{
 		p = read_token(p, arg2, sizeof(arg2));
@@ -18032,7 +18249,7 @@ static void cmd_display(const char *args)
 		return;
 	}
 
-	terminal_write_line("Usage: display [show|vga25|vga50|fb|mode <show|list|1080p|900p|768p|720p|WIDTHxHEIGHT[xBPP]>|cursor <show|underline|block|bar>]");
+	terminal_write_line("Usage: display [show|vga25|vga50|fb|mode <show|list|1080p|900p|768p|720p|WIDTHxHEIGHT[xBPP]>|scale <show|auto|1|2|3>|cursor <show|underline|block|bar>]");
 }
 
 static void cmd_fbfont(const char *args)
@@ -20687,7 +20904,7 @@ static void run_command_dispatch(void)
 	{
 		if (input_buffer[7] == '\0') cmd_display("show");
 		else if (input_buffer[7] == ' ') cmd_display(input_buffer + 8);
-		else terminal_write_line("Usage: display [show|vga25|vga50|fb|mode <show|list|1080p|900p|768p|720p|WIDTHxHEIGHT[xBPP]>|cursor <show|underline|block|bar>]");
+		else terminal_write_line("Usage: display [show|vga25|vga50|fb|mode <show|list|1080p|900p|768p|720p|WIDTHxHEIGHT[xBPP]>|scale <show|auto|1|2|3>|cursor <show|underline|block|bar>]");
 	}
 	else if (string_starts_with(input_buffer, "fbfont"))
 	{
