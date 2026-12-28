@@ -47,6 +47,13 @@ void screen_fb_draw_char(unsigned int px, unsigned int py, char ch, unsigned int
 void screen_fb_draw_string(unsigned int px, unsigned int py, const char *s, unsigned int fg, unsigned int bg);
 unsigned int screen_fb_font_w(void);
 unsigned int screen_fb_cell_h(void);
+/* Real pixels per drawn pixel. Width, height and all positions are in drawn
+   pixels. Setting 0 chooses the scale by the resolution. */
+unsigned int screen_fb_get_scale(void);
+int  screen_fb_set_scale(unsigned int scale);
+/* Limit drawing to a rectangle, until the next call or the reset */
+void screen_fb_set_clip(int x, int y, int w, int h);
+void screen_fb_reset_clip(void);
 /* Batch drawing: everything drawn between begin and end reaches the
    screen in one copy at end_frame (calls may nest). */
 void screen_fb_begin_frame(void);

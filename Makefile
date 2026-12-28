@@ -54,6 +54,7 @@ CORE_OBJS  :=  \
 	$(BUILD_DIR)/idt.o  \
 	$(BUILD_DIR)/kernel.o  \
 	$(BUILD_DIR)/terminal.o  \
+	$(BUILD_DIR)/gui.o  \
 	$(BUILD_DIR)/screen.o  \
 	$(BUILD_DIR)/serial.o  \
 	$(BUILD_DIR)/ata.o  \
@@ -115,7 +116,10 @@ $(BUILD_DIR)/idt.o:  arch/x86_64/idt.c  Makefile  |  $(BUILD_DIR)
 $(BUILD_DIR)/kernel.o:  kernel/kernel.c  Makefile  |  $(BUILD_DIR)
 	$(CC)  $(CFLAGS)  -c  $<  -o  $@
 
-$(BUILD_DIR)/terminal.o:  kernel/terminal.c  Makefile  |  $(BUILD_DIR)
+$(BUILD_DIR)/terminal.o:  kernel/terminal.c  include/terminal_internal.h  Makefile  |  $(BUILD_DIR)
+	$(CC)  $(CFLAGS)  -c  $<  -o  $@
+
+$(BUILD_DIR)/gui.o:  kernel/gui.c  include/terminal_internal.h  Makefile  |  $(BUILD_DIR)
 	$(CC)  $(CFLAGS)  -c  $<  -o  $@
 
 $(BUILD_DIR)/screen.o:  drivers/screen.c  Makefile  |  $(BUILD_DIR)

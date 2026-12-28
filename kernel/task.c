@@ -243,6 +243,13 @@ void task_set_preemption(int enabled)
     preempt_enabled = enabled ? 1 : 0;
 }
 
+/* Non-zero while a task waits that the timer interrupted in its work (and
+ * that did not yield by itself), so the idle loop should not halt. */
+int task_work_waiting(void)
+{
+    return preempt_disable_count > 0;
+}
+
 int task_get_preemption(void)
 {
     return preempt_enabled;
@@ -283,8 +290,24 @@ static void task_trampoline(void)
     task_exit();
 }
 
+/* Disable interrupts and return the old RFLAGS for irq_restore(). */
+static unsigned long irq_save(void)
+{
+    unsigned long flags;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+static void irq_restore(unsigned long flags)
+{
+    if (flags & 0x200UL) __asm__ volatile("sti" : : : "memory");
+}
+
 /*
  * Switch to the next READY task in the circular list.
+ * Interrupts must be disabled: a timer tick between the change of
+ * current_task and task_switch() would save the context of the old task
+ * as that of the new one.
  * The caller has already updated current_task->state and moved
  * current_task if needed.
  */
@@ -369,33 +392,33 @@ int task_create(const char *name, void (*entry)(void *), void *arg)
     stack_top = (unsigned long)t->stack_base + (unsigned long)(TASK_STACK_PAGES * 4096);
 
     /*
-     * Build the initial context so task_switch() can pop RFLAGS, six
-     * callee-saved registers, and ret into task_trampoline.
+     * Build the initial context in the order in which task_switch() pops it:
+     * six callee-saved registers, RFLAGS, and ret into task_trampoline.
      *
      *  stack_top - 8  : alignment pad (skipped; not popped)
      *  stack_top - 16 : task_trampoline  ← return address for ret
-     *  stack_top - 24 : 0  (rbx)
-     *  stack_top - 32 : 0  (rbp)
-     *  stack_top - 40 : 0  (r12)
-     *  stack_top - 48 : 0  (r13)
-     *  stack_top - 56 : 0  (r14)
-     *  stack_top - 64 : 0  (r15)
-     *  stack_top - 72 : 0x202  (RFLAGS: IF=1)  ← initial rsp
+     *  stack_top - 24 : 0x202  (RFLAGS: IF=1)
+     *  stack_top - 32 : 0  (rbx)
+     *  stack_top - 40 : 0  (rbp)
+     *  stack_top - 48 : 0  (r12)
+     *  stack_top - 56 : 0  (r13)
+     *  stack_top - 64 : 0  (r14)
+     *  stack_top - 72 : 0  (r15)  ← initial rsp
      *
-     * After popfq, six pops and ret, RSP = stack_top - 8, which is
+     * After six pops, popfq and ret, RSP = stack_top - 8, which is
      * 8 (mod 16) with a page-aligned stack_top — matching the ABI
      * requirement at function entry.
      */
     sp = (unsigned long *)stack_top;
     sp--;                                       /* alignment pad */
     *(--sp) = (unsigned long)task_trampoline;   /* return addr   */
+    *(--sp) = 0x202UL; /* RFLAGS: IF=1, reserved bit 1 set */
     *(--sp) = 0; /* rbx */
     *(--sp) = 0; /* rbp */
     *(--sp) = 0; /* r12 */
     *(--sp) = 0; /* r13 */
     *(--sp) = 0; /* r14 */
     *(--sp) = 0; /* r15 */
-    *(--sp) = 0x202UL; /* RFLAGS: IF=1, reserved bit 1 set */
 
     t->rsp   = (unsigned long)sp;
     t->id    = next_id++;
@@ -416,12 +439,14 @@ int task_create(const char *name, void (*entry)(void *), void *arg)
 
 void task_yield(void)
 {
+    unsigned long flags = irq_save();
     task_t *old = current_task;
     old->state = TASK_STATE_READY;
     do_switch_to_next(old);
     /* When we are switched back to, state is already RUNNING (set by
        the task that woke us).  Restore our own RUNNING mark. */
     current_task->state = TASK_STATE_RUNNING;
+    irq_restore(flags);
 }
 
 void task_exit(void)
@@ -445,6 +470,7 @@ void task_exit(void)
         return;
     }
     task_log_event("exit", current_task);
+    arch_disable_interrupts();
     current_task->state = TASK_STATE_ZOMBIE;
     do_switch_to_next(current_task);
     for (;;) arch_halt(); /* should never reach here */

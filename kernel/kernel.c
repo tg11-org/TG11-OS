@@ -75,6 +75,6 @@ void kernel_main(unsigned long mb2_info_addr)
     {
         if (shell_watchdog_on) kernel_ensure_shell_task();
         task_yield();
-        arch_halt();
+        if (!task_work_waiting()) arch_halt();
     }
 }

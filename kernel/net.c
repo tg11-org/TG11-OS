@@ -1104,19 +1104,29 @@ enum tcp_state {
     TCP_FIN_WAIT_1,
     TCP_FIN_WAIT_2,
     TCP_CLOSE_WAIT,
-    TCP_LAST_ACK,
-    TCP_TIME_WAIT
+    TCP_LAST_ACK
 };
 
+#define TCP_MSS        1460  /* largest segment we accept (Ethernet) */
+#define TCP_SEND_MAX   1400  /* largest segment we send */
+#define TCP_RETRIES    5     /* sends of one segment before giving up */
+#define TCP_RTO_TICKS  50    /* first wait for an answer (0.5 s), then doubled */
+
 struct tcp_conn {
-    int            active;
+    int            active;       /* slot in use, until net_tcp_close() */
     enum tcp_state state;
     unsigned char  remote_ip[4];
+    unsigned char  remote_mac[ETH_ALEN];
     unsigned short local_port;
     unsigned short remote_port;
-    unsigned int   seq;          /* our next sequence number */
+    unsigned int   seq;          /* next sequence number we will send */
+    unsigned int   una;          /* oldest byte the remote has not confirmed */
     unsigned int   ack;          /* next expected byte from remote */
-    unsigned char  rx_buf[NET_TCP_BUF_SIZE];
+    unsigned int   peer_window;  /* bytes the remote can take */
+    unsigned int   peer_mss;     /* largest segment the remote takes */
+    unsigned int   adv_window;   /* window in our last segment */
+    unsigned char  rx_buf[NET_TCP_BUF_SIZE]; /* ring buffer */
+    unsigned long  rx_head;      /* position of the oldest byte */
     unsigned long  rx_len;       /* bytes available in rx_buf */
     int            rx_fin;       /* remote sent FIN */
 };
@@ -1153,21 +1163,25 @@ static unsigned short tcp_checksum(const unsigned char src_ip[4],
     return htons((unsigned short)(~sum));
 }
 
-/* Send a raw TCP segment with flags. data/data_len can be NULL/0. */
-static int tcp_send_segment(struct tcp_conn *c, unsigned char flags,
-                            const void *data, unsigned long data_len)
+/* Sequence numbers wrap around, so compare their distance. */
+static int seq_diff(unsigned int a, unsigned int b)
+{
+    return (int)(a - b);
+}
+
+/* Send a TCP segment that starts at sequence number seq.
+ * data/data_len can be NULL/0. */
+static int tcp_send_segment_at(struct tcp_conn *c, unsigned int seq,
+                               unsigned char flags,
+                               const void *data, unsigned long data_len)
 {
     unsigned char pkt[1500];
     struct ipv4_hdr *ip;
     struct tcp_hdr *tcp;
-    unsigned long tcp_hdr_len = 20;
+    unsigned long tcp_hdr_len = (flags & TCP_SYN) ? 24 : 20;
     unsigned long total;
-    unsigned char dst_mac[ETH_ALEN];
 
     if (tcp_hdr_len + data_len + sizeof(struct ipv4_hdr) > sizeof(pkt))
-        return -1;
-
-    if (resolve_mac(c->remote_ip, dst_mac) != 0)
         return -1;
 
     total = sizeof(struct ipv4_hdr) + tcp_hdr_len + data_len;
@@ -1185,12 +1199,24 @@ static int tcp_send_segment(struct tcp_conn *c, unsigned char flags,
     tcp = (struct tcp_hdr *)(pkt + sizeof(struct ipv4_hdr));
     tcp->src_port = htons(c->local_port);
     tcp->dst_port = htons(c->remote_port);
-    tcp->seq_num  = htonl(c->seq);
+    tcp->seq_num  = htonl(seq);
     tcp->ack_num  = htonl(c->ack);
     tcp->data_off = (unsigned char)((tcp_hdr_len / 4) << 4);
     tcp->flags    = flags;
-    tcp->window   = htons(NET_TCP_BUF_SIZE);
+    /* Offer only the space that is really free, so that the remote never
+       sends more than we can keep. */
+    c->adv_window = (unsigned int)(NET_TCP_BUF_SIZE - c->rx_len);
+    tcp->window   = htons((unsigned short)c->adv_window);
     tcp->checksum = 0;
+
+    if (flags & TCP_SYN)
+    {
+        unsigned char *opt = pkt + sizeof(struct ipv4_hdr) + 20;
+        opt[0] = 2; /* maximum segment size */
+        opt[1] = 4;
+        opt[2] = (unsigned char)(TCP_MSS >> 8);
+        opt[3] = (unsigned char)(TCP_MSS & 0xFF);
+    }
 
     if (data_len > 0)
         mem_copy(pkt + sizeof(struct ipv4_hdr) + tcp_hdr_len, data, data_len);
@@ -1199,7 +1225,79 @@ static int tcp_send_segment(struct tcp_conn *c, unsigned char flags,
                                  pkt + sizeof(struct ipv4_hdr),
                                  tcp_hdr_len + data_len);
 
-    return send_eth(dst_mac, ETH_TYPE_IPV4, pkt, total);
+    return send_eth(c->remote_mac, ETH_TYPE_IPV4, pkt, total);
+}
+
+/* Confirm what we have received so far. */
+static void tcp_send_ack(struct tcp_conn *c)
+{
+    tcp_send_segment_at(c, c->seq, TCP_ACK, (void *)0, 0);
+}
+
+/* Largest segment the remote accepts, from the options of its SYN. */
+static unsigned int tcp_parse_mss(const unsigned char *opt, unsigned long len)
+{
+    unsigned long i = 0;
+
+    while (i < len)
+    {
+        if (opt[i] == 0) break;            /* end of options */
+        if (opt[i] == 1) { i++; continue; } /* padding */
+        if (i + 1 >= len || opt[i + 1] < 2 || i + opt[i + 1] > len) break;
+        if (opt[i] == 2 && opt[i + 1] == 4)
+        {
+            unsigned int mss = ((unsigned int)opt[i + 2] << 8) | opt[i + 3];
+            if (mss > 0) return mss;
+        }
+        i += opt[i + 1];
+    }
+    return 536; /* the default without the option */
+}
+
+/* Take the data and FIN of a segment. Only bytes that fit into the buffer are
+ * confirmed. The remote sends the rest again. */
+static void tcp_receive(struct tcp_conn *c, unsigned int seq_num, int fin,
+                        const unsigned char *data, unsigned long data_len)
+{
+    int skip;
+
+    if (data_len == 0 && !fin) return;
+
+    skip = seq_diff(c->ack, seq_num); /* bytes of it that we already have */
+    if (skip < 0 || (unsigned long)skip > data_len || c->rx_fin)
+    {
+        /* A gap (a segment was lost) or something old: say again what we
+           expect next. */
+        tcp_send_ack(c);
+        return;
+    }
+    data     += skip;
+    data_len -= (unsigned long)skip;
+
+    if (c->state == TCP_ESTABLISHED)
+    {
+        unsigned long space = NET_TCP_BUF_SIZE - c->rx_len;
+        unsigned long take = data_len < space ? data_len : space;
+        unsigned long i;
+
+        for (i = 0; i < take; i++)
+            c->rx_buf[(c->rx_head + c->rx_len + i) % NET_TCP_BUF_SIZE] = data[i];
+        c->rx_len += take;
+        c->ack    += (unsigned int)take;
+        if (take < data_len) fin = 0; /* the FIN comes after the rest */
+    }
+    else
+    {
+        c->ack += (unsigned int)data_len; /* closing: nobody reads it */
+    }
+
+    if (fin)
+    {
+        c->ack++;
+        c->rx_fin = 1;
+        if (c->state == TCP_ESTABLISHED) c->state = TCP_CLOSE_WAIT;
+    }
+    tcp_send_ack(c);
 }
 
 /* Handle incoming TCP segment */
@@ -1233,6 +1331,7 @@ static void handle_tcp(const unsigned char *ip_payload, unsigned long ip_payload
     for (i = 0; i < NET_TCP_MAX_CONN; i++)
     {
         if (tcp_conns[i].active &&
+            tcp_conns[i].state != TCP_CLOSED &&
             tcp_conns[i].local_port == dst_port &&
             tcp_conns[i].remote_port == src_port &&
             ip_eq(tcp_conns[i].remote_ip, src_ip))
@@ -1244,99 +1343,94 @@ static void handle_tcp(const unsigned char *ip_payload, unsigned long ip_payload
 
     if (!c) return; /* no connection for this segment */
 
-    /* RST kills the connection immediately */
-    if (flags & TCP_RST)
+    /* Damaged on the way: drop it, the remote sends it again. */
+    if (tcp_checksum(src_ip, net_cfg.ip, ip_payload, ip_payload_len) != 0) return;
+
+    if (c->state == TCP_SYN_SENT)
     {
-        c->state  = TCP_CLOSED;
-        c->active = 0;
+        if (!(flags & TCP_ACK) || ack_num != c->seq) return;
+        if (flags & TCP_RST)
+        {
+            c->state = TCP_CLOSED; /* refused */
+            return;
+        }
+        if (!(flags & TCP_SYN)) return;
+        c->una         = ack_num;
+        c->ack         = seq_num + 1;
+        c->peer_window = ntohs(tcp->window);
+        c->peer_mss    = tcp_parse_mss(ip_payload + 20, hdr_len - 20);
+        c->state       = TCP_ESTABLISHED;
+        tcp_send_ack(c); /* completes the handshake */
         return;
     }
 
-    switch (c->state)
+    if (flags & TCP_RST)
     {
-    case TCP_SYN_SENT:
-        if ((flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK))
-        {
-            c->ack = seq_num + 1;
-            c->seq = ack_num;
-            c->state = TCP_ESTABLISHED;
-            /* Send ACK to complete handshake */
-            tcp_send_segment(c, TCP_ACK, (void *)0, 0);
-        }
-        break;
-
-    case TCP_ESTABLISHED:
-        /* Handle incoming data */
-        if (data_len > 0 && seq_num == c->ack)
-        {
-            unsigned long space = NET_TCP_BUF_SIZE - c->rx_len;
-            unsigned long copy = data_len < space ? data_len : space;
-            if (copy > 0)
-            {
-                mem_copy(c->rx_buf + c->rx_len, data, copy);
-                c->rx_len += copy;
-            }
-            c->ack = seq_num + (unsigned int)data_len;
-            tcp_send_segment(c, TCP_ACK, (void *)0, 0);
-        }
-        /* Handle FIN */
-        if (flags & TCP_FIN)
-        {
-            if (data_len == 0) c->ack = seq_num + 1;
-            c->rx_fin = 1;
-            c->state = TCP_CLOSE_WAIT;
-            tcp_send_segment(c, TCP_ACK, (void *)0, 0);
-        }
-        break;
-
-    case TCP_FIN_WAIT_1:
-        if (flags & TCP_ACK)
-        {
-            c->seq = ack_num;
-            if (flags & TCP_FIN)
-            {
-                c->ack = seq_num + 1;
-                c->state = TCP_TIME_WAIT;
-                tcp_send_segment(c, TCP_ACK, (void *)0, 0);
-                /* Immediately close in our simple implementation */
-                c->state  = TCP_CLOSED;
-                c->active = 0;
-            }
-            else
-            {
-                c->state = TCP_FIN_WAIT_2;
-            }
-        }
-        break;
-
-    case TCP_FIN_WAIT_2:
-        if (flags & TCP_FIN)
-        {
-            c->ack = seq_num + 1;
-            tcp_send_segment(c, TCP_ACK, (void *)0, 0);
-            c->state  = TCP_CLOSED;
-            c->active = 0;
-        }
-        break;
-
-    case TCP_LAST_ACK:
-        if (flags & TCP_ACK)
-        {
-            c->state  = TCP_CLOSED;
-            c->active = 0;
-        }
-        break;
-
-    default:
-        break;
+        /* Only believe it at the expected place. Data that has arrived can
+           still be read. */
+        if (seq_num == c->ack) c->state = TCP_CLOSED;
+        return;
     }
+
+    if (flags & TCP_SYN)
+    {
+        tcp_send_ack(c); /* our last handshake packet was lost */
+        return;
+    }
+
+    if ((flags & TCP_ACK) &&
+        seq_diff(ack_num, c->una) >= 0 && seq_diff(c->seq, ack_num) >= 0)
+    {
+        c->una         = ack_num;
+        c->peer_window = ntohs(tcp->window);
+        if (ack_num == c->seq) /* everything arrived, our FIN included */
+        {
+            if (c->state == TCP_FIN_WAIT_1) c->state = TCP_FIN_WAIT_2;
+            else if (c->state == TCP_LAST_ACK) { c->state = TCP_CLOSED; return; }
+        }
+    }
+
+    tcp_receive(c, seq_num, (flags & TCP_FIN) != 0, data, data_len);
+
+    if (c->state == TCP_FIN_WAIT_2 && c->rx_fin)
+        c->state = TCP_CLOSED;
+}
+
+/* Send the segment that starts at c->una until the remote confirms all of it.
+ * c->seq must already be behind it. Returns 0 on success, -1 on failure. */
+static int tcp_send_reliable(struct tcp_conn *c, unsigned char flags,
+                             const void *data, unsigned long len)
+{
+    unsigned int  start = c->una;
+    unsigned int  end   = c->seq;
+    unsigned long wait  = TCP_RTO_TICKS;
+    int tries;
+
+    for (tries = 0; tries < TCP_RETRIES; tries++)
+    {
+        unsigned long deadline;
+
+        /* A full transmit ring counts as a lost packet. */
+        tcp_send_segment_at(c, start, flags, data, len);
+        deadline = timer_ticks() + wait;
+        while (timer_ticks() < deadline)
+        {
+            net_poll();
+            if (seq_diff(c->una, end) >= 0) return 0;
+            if (c->state == TCP_CLOSED) return -1;
+        }
+        wait *= 2;
+    }
+    return -1;
 }
 
 int net_tcp_connect(const unsigned char dst_ip[4], unsigned short dst_port)
 {
     struct tcp_conn *c = (void *)0;
+    unsigned char mac[ETH_ALEN];
     int idx = -1, i;
-    unsigned long deadline;
+
+    if (resolve_mac(dst_ip, mac) != 0) return -1;
 
     /* Find a free slot */
     for (i = 0; i < NET_TCP_MAX_CONN; i++)
@@ -1354,65 +1448,45 @@ int net_tcp_connect(const unsigned char dst_ip[4], unsigned short dst_port)
     c->active      = 1;
     c->state       = TCP_SYN_SENT;
     ip_copy(c->remote_ip, dst_ip);
+    mac_copy(c->remote_mac, mac);
     c->local_port  = tcp_next_port++;
     if (tcp_next_port == 0) tcp_next_port = 49152;
     c->remote_port = dst_port;
-    c->seq         = 1000 + timer_ticks(); /* simple ISN */
+    c->una         = 1000 + (unsigned int)timer_ticks(); /* simple ISN */
+    c->seq         = c->una + 1; /* SYN consumes one sequence number */
 
-    /* Send SYN */
-    if (tcp_send_segment(c, TCP_SYN, (void *)0, 0) != 0)
+    if (tcp_send_reliable(c, TCP_SYN, (void *)0, 0) != 0)
     {
+        c->state  = TCP_CLOSED;
         c->active = 0;
         return -1;
     }
-    c->seq++; /* SYN consumes one sequence number */
-
-    /* Wait for SYN-ACK (5 seconds) */
-    deadline = timer_ticks() + 500;
-    while (timer_ticks() < deadline)
-    {
-        net_poll();
-        if (c->state == TCP_ESTABLISHED)
-            return idx;
-        if (c->state == TCP_CLOSED)
-        {
-            c->active = 0;
-            return -1;
-        }
-    }
-
-    /* Timeout */
-    c->active = 0;
-    c->state  = TCP_CLOSED;
-    return -1;
+    return idx;
 }
 
 int net_tcp_send(int conn, const void *data, unsigned long len)
 {
     struct tcp_conn *c;
+    const unsigned char *p = (const unsigned char *)data;
 
     if (conn < 0 || conn >= NET_TCP_MAX_CONN) return -1;
     c = &tcp_conns[conn];
-    if (!c->active || c->state != TCP_ESTABLISHED) return -1;
+    if (!c->active) return -1;
 
-    /* Send in chunks of up to 1400 bytes (safe MSS) */
+    while (len > 0)
     {
-        const unsigned char *p = (const unsigned char *)data;
-        unsigned long remaining = len;
-        while (remaining > 0)
-        {
-            unsigned long chunk = remaining > 1400 ? 1400 : remaining;
-            if (tcp_send_segment(c, TCP_ACK | TCP_PSH, p, chunk) != 0)
-                return -1;
-            c->seq += (unsigned int)chunk;
-            p += chunk;
-            remaining -= chunk;
-            /* Brief delay between chunks */
-            {
-                unsigned long wait = timer_ticks() + 2;
-                while (timer_ticks() < wait) net_poll();
-            }
-        }
+        unsigned long chunk = len;
+
+        if (c->state != TCP_ESTABLISHED && c->state != TCP_CLOSE_WAIT) return -1;
+        if (chunk > TCP_SEND_MAX)   chunk = TCP_SEND_MAX;
+        if (chunk > c->peer_mss)    chunk = c->peer_mss;
+        if (chunk > c->peer_window) chunk = c->peer_window;
+        if (chunk == 0) chunk = 1; /* the remote is full: ask with one byte */
+
+        c->seq = c->una + (unsigned int)chunk;
+        if (tcp_send_reliable(c, TCP_ACK | TCP_PSH, p, chunk) != 0) return -1;
+        p   += chunk;
+        len -= chunk;
     }
     return 0;
 }
@@ -1420,8 +1494,9 @@ int net_tcp_send(int conn, const void *data, unsigned long len)
 int net_tcp_recv(int conn, void *buf, unsigned long buf_size, unsigned long timeout_ticks)
 {
     struct tcp_conn *c;
+    unsigned char *out = (unsigned char *)buf;
     unsigned long deadline;
-    unsigned long copy;
+    unsigned long copy, i;
 
     if (conn < 0 || conn >= NET_TCP_MAX_CONN) return -1;
     c = &tcp_conns[conn];
@@ -1429,36 +1504,31 @@ int net_tcp_recv(int conn, void *buf, unsigned long buf_size, unsigned long time
 
     deadline = timer_ticks() + timeout_ticks;
 
-    while (timer_ticks() < deadline)
+    for (;;)
     {
         net_poll();
 
         if (c->rx_len > 0)
         {
             copy = c->rx_len < buf_size ? c->rx_len : buf_size;
-            mem_copy(buf, c->rx_buf, copy);
-            /* Shift remaining data */
-            if (copy < c->rx_len)
-            {
-                unsigned long remaining = c->rx_len - copy;
-                unsigned long j;
-                for (j = 0; j < remaining; j++)
-                    c->rx_buf[j] = c->rx_buf[copy + j];
-                c->rx_len = remaining;
-            }
-            else
-            {
-                c->rx_len = 0;
-            }
+            for (i = 0; i < copy; i++)
+                out[i] = c->rx_buf[(c->rx_head + i) % NET_TCP_BUF_SIZE];
+            c->rx_head = (c->rx_head + copy) % NET_TCP_BUF_SIZE;
+            c->rx_len -= copy;
+
+            /* Tell the remote when a nearly full buffer has space again,
+               otherwise it waits. */
+            if (c->state == TCP_ESTABLISHED &&
+                c->adv_window < NET_TCP_BUF_SIZE / 2 &&
+                NET_TCP_BUF_SIZE - c->rx_len >= NET_TCP_BUF_SIZE / 2)
+                tcp_send_ack(c);
             return (int)copy;
         }
 
-        /* Connection closed by remote? */
-        if (c->rx_fin || c->state == TCP_CLOSE_WAIT || c->state == TCP_CLOSED)
-            return 0;
+        if (c->rx_fin) return 0;                  /* closed by the remote */
+        if (c->state == TCP_CLOSED) return -1;    /* broken off */
+        if (timer_ticks() >= deadline) return -1; /* timeout */
     }
-
-    return -1; /* timeout */
 }
 
 void net_tcp_close(int conn)
@@ -1469,27 +1539,17 @@ void net_tcp_close(int conn)
     c = &tcp_conns[conn];
     if (!c->active) return;
 
-    if (c->state == TCP_ESTABLISHED)
+    if (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT)
     {
-        c->state = TCP_FIN_WAIT_1;
-        tcp_send_segment(c, TCP_FIN | TCP_ACK, (void *)0, 0);
-        c->seq++;
+        c->state = (c->state == TCP_ESTABLISHED) ? TCP_FIN_WAIT_1 : TCP_LAST_ACK;
+        c->rx_len = 0;
+        c->seq = c->una + 1; /* FIN consumes one sequence number */
+        tcp_send_reliable(c, TCP_FIN | TCP_ACK, (void *)0, 0);
 
-        /* Wait briefly for FIN-ACK */
+        /* Wait briefly for the FIN of the remote */
         {
-            unsigned long deadline = timer_ticks() + 200;
-            while (timer_ticks() < deadline && c->active)
-                net_poll();
-        }
-    }
-    else if (c->state == TCP_CLOSE_WAIT)
-    {
-        c->state = TCP_LAST_ACK;
-        tcp_send_segment(c, TCP_FIN | TCP_ACK, (void *)0, 0);
-        c->seq++;
-        {
-            unsigned long deadline = timer_ticks() + 200;
-            while (timer_ticks() < deadline && c->active)
+            unsigned long deadline = timer_ticks() + 100;
+            while (timer_ticks() < deadline && c->state != TCP_CLOSED)
                 net_poll();
         }
     }
