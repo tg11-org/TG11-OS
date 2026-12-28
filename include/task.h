@@ -72,6 +72,7 @@ void  task_preempt_tick(void);
 /* Enable or disable timer-driven preemptive scheduling.                     */
 void  task_set_preemption(int enabled);
 int   task_get_preemption(void);
+int   task_work_waiting(void);
 
 /* Run an already-loaded ELF user program in ring 3.  Blocks until the user
  * program exits via SYS_EXIT.  The ELF's pages must already be mapped with
