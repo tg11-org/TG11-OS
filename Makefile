@@ -134,8 +134,15 @@ $(BUILD_DIR)/ata.o:  drivers/ata.c  Makefile  |  $(BUILD_DIR)
 $(BUILD_DIR)/blockdev.o:  drivers/blockdev.c  Makefile  |  $(BUILD_DIR)
 	$(CC)  $(CFLAGS)  -c  $<  -o  $@
 
+#  make  TVN=temvryn  builds  the  drivers  that  also  exist  in  Temvryn  from  their
+#  .tvn  files.  Without  it,  the  C  files  are  used.  Run  make  clean  in  between.
+ifdef  TVN
+$(BUILD_DIR)/mouse.o:  drivers/mouse.tvn  drivers/temvryn.toml  Makefile  |  $(BUILD_DIR)
+	$(TVN)  build  --target  bare-x64  --object  $<  --output  $@
+else
 $(BUILD_DIR)/mouse.o:  drivers/mouse.c  Makefile  |  $(BUILD_DIR)
 	$(CC)  $(CFLAGS)  -c  $<  -o  $@
+endif
 
 $(BUILD_DIR)/memmap.o:  kernel/memmap.c  Makefile  |  $(BUILD_DIR)
 	$(CC)  $(CFLAGS)  -c  $<  -o  $@

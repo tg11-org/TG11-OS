@@ -664,6 +664,33 @@ void double_fault_handler(struct exception_frame *frame)
 	panic_wait_for_keys(0);
 }
 
+/* Called by the parts written in Temvryn when a check fails, for example an
+   index behind the end of an array. The text has the file and the line. */
+void temvryn_error(const char *text, unsigned long size)
+{
+	unsigned long i;
+
+	arch_disable_interrupts();
+	terminal_panic_prepare();
+	screen_set_color(0x4F); /* bright white text on red background */
+	screen_clear();
+
+	terminal_write_line("====================================");
+	terminal_write_line("       *** ERROR IN A DRIVER ***");
+	terminal_write_line("====================================");
+	for (i = 0; i < size; i++)
+	{
+		char one[2] = { text[i], '\0' };
+		terminal_write(one);
+	}
+	terminal_write_line("");
+	terminal_write_line("System halted.");
+	terminal_write("Press F11 (or R) to reboot, F12 (or P) to power down.\n");
+
+	panic_wait_for_keys(0);
+	for (;;) arch_halt();
+}
+
 /*
  * Page Fault Recovery Skeleton
  * 
