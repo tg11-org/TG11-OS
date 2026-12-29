@@ -183,8 +183,13 @@ $(BUILD_DIR)/fat32.o:  kernel/fat32.c  Makefile  |  $(BUILD_DIR)
 $(BUILD_DIR)/basic.o:  kernel/basic.c  Makefile  |  $(BUILD_DIR)
 	$(CC)  $(CFLAGS)  -c  $<  -o  $@
 
+ifdef  TVN
+$(BUILD_DIR)/pci.o:  drivers/pci.tvn  drivers/temvryn.toml  Makefile  |  $(BUILD_DIR)
+	$(TVN)  build  --target  bare-x64  --object  $<  --output  $@
+else
 $(BUILD_DIR)/pci.o:  drivers/pci.c  Makefile  |  $(BUILD_DIR)
 	$(CC)  $(CFLAGS)  -c  $<  -o  $@
+endif
 
 $(BUILD_DIR)/e1000.o:  drivers/e1000.c  Makefile  |  $(BUILD_DIR)
 	$(CC)  $(CFLAGS)  -c  $<  -o  $@
