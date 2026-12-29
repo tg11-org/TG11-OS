@@ -1,0 +1,610 @@
+"""USB 3 controllers (xHCI), which nearly all PCs since about 2012 have. They also
+serve the older devices, and that is what this driver is for: keyboards, mice and
+hubs up to USB 2. Faster devices, such as disks, are left alone.
+
+Driver and controller talk through rings in memory. The driver writes orders into
+one ring, and the transfers for each part of a device into another, and then
+rings a doorbell. The controller answers in a third ring. The lowest bit of each
+entry says who wrote it last, and changes its meaning with every round.
+
+Section numbers are those of the xHCI specification 1.2."""
+import core.memory as memory
+import log
+import usb_bus as bus
+
+const CONTROLLERS: usize = 4
+const DEVICES: usize = 32
+const LISTENERS: usize = 8
+const XHCI: u32 = 0x0C0330
+const EHCI: u32 = 0x0C0320
+const PAGE: usize = 4096
+const REGISTER_PAGES: usize = 16
+const MAPPED: usize = 0x1_0000_0000  # The kernel sees this much memory directly.
+
+# The registers of a controller (5.4), counted from the operational ones.
+const COMMAND: usize = 0x00
+const STATUS: usize = 0x04
+const PAGE_SIZE: usize = 0x08
+const ORDERS: usize = 0x18
+const DEVICE_LIST: usize = 0x30
+const CONFIGURE: usize = 0x38
+const FIRST_PLUG: usize = 0x400
+
+const RUN: u32 = 1
+const RESET: u32 = 2
+const IS_HALTED: u32 = 1
+const IS_NOT_READY: u32 = 1 << 11
+
+# The state of a plug (5.4.8). Writing the state back as it was would switch the
+# plug off, so only the bits in KEEP are written back.
+const IS_CONNECTED: u32 = 1
+const IS_ENABLED: u32 = 2
+const RESET_PLUG: u32 = 1 << 4
+const HAS_POWER: u32 = 1 << 9
+const HAS_CHANGED: u32 = 1 << 17
+const RESET_DONE: u32 = 1 << 21
+const ALL_CHANGES: u32 = 0x00FE0000
+const KEEP: u32 = 0x0E00C200
+
+# The first registers of interrupter 0 (5.5.2), counted from the runtime ones.
+const EVENT_SEGMENTS: usize = 0x28
+const EVENT_TABLE: usize = 0x30
+const EVENT_PLACE: usize = 0x38
+
+# What an entry of a ring is (6.4.6), already in its place in `control`.
+const NORMAL: u32 = 1 << 10
+const SETUP: u32 = 2 << 10
+const DATA: u32 = 3 << 10
+const END_OF_REQUEST: u32 = 4 << 10
+const LINK: u32 = 6 << 10
+const ENABLE_SLOT: u32 = 9 << 10
+const DISABLE_SLOT: u32 = 10 << 10
+const ADDRESS_DEVICE: u32 = 11 << 10
+const CONFIGURE_ENDPOINT: u32 = 12 << 10
+const CHANGE_CONTEXT: u32 = 13 << 10
+const RESET_ENDPOINT: u32 = 14 << 10
+const STOP_ENDPOINT: u32 = 15 << 10
+const SET_PLACE: u32 = 16 << 10
+const TRANSFER_EVENT: u32 = 32
+const ORDER_EVENT: u32 = 33
+
+const CYCLE: u32 = 1
+const TOGGLE: u32 = 2
+const TELL_IF_SHORT: u32 = 1 << 2
+const TELL: u32 = 1 << 5
+const HAS_DATA_INSIDE: u32 = 1 << 6
+const INWARD: u32 = 1 << 16
+
+# How something ended (6.4.5). 0 stands for not yet.
+const FINE: u32 = 1
+const SHORT: u32 = 13
+
+const RING_ENTRIES: u32 = 64
+const EVENT_ENTRIES: u32 = 256
+const LARGEST_NEWS: u32 = 64
+
+struct Entry:
+    low: u32
+    high: u32
+    status: u32
+    control: u32
+
+struct Ring:
+    start: usize
+    place: u32
+    cycle: u32
+
+struct Controller:
+    registers: usize
+    runtime: usize
+    doorbells: usize
+    plugs: u32
+    context_size: usize
+    device_list: usize
+    # The description of a device for the next order.
+    input: usize
+    orders: Ring
+    events: Ring
+    # Orders are carried out one after the other, so counting them is enough.
+    sent: u32
+    done: u32
+    order_result: u32
+    order_device: u32
+
+struct Place:
+    controller: usize
+    device: u32
+    # What the controller knows about the device, and the ring for requests.
+    context: usize
+    requests: Ring
+
+struct Listener:
+    controller: usize
+    device: u32
+    endpoint: u32
+    plug: u32
+    ring: Ring
+    data: usize
+    size: u32
+    result: u32
+    errors: u32
+    # After an error, the number of the order that repairs the endpoint.
+    is_in_repair: bool
+    repaired_at: u32
+
+@extern
+def phys_alloc_pages(count: u64) -> u64:
+    pass
+
+@extern
+def virt_reserve_pages(count: u64) -> u64:
+    pass
+
+@extern
+def paging_map_page(address: u64, physical: u64, flags: u64) -> i32:
+    pass
+
+var controllers: array[Controller, CONTROLLERS] = [Controller(0, 0, 0, 0, 0, 0, 0, Ring(0, 0, 0), Ring(0, 0, 0), 0, 0, 0, 0)] * CONTROLLERS
+var controller_count: usize = 0
+var places: array[Place, DEVICES] = [Place(0, 0, 0, Ring(0, 0, 0))] * DEVICES
+var place_count: usize = 0
+var listeners: array[Listener, LISTENERS] = [Listener(0, 0, 0, 0, Ring(0, 0, 0), 0, 0, 0, 0, false, 0)] * LISTENERS
+var listener_count: usize = 0
+
+# Whether plugs of a USB 2 controller are now ours.
+var has_taken_plugs = false
+
+# Until all devices are found, the timer keeps away from the rings.
+var is_starting = true
+
+# The request that `ask` is waiting for.
+var asked_controller: usize = 0
+var asked_device: u32 = 0
+var request_result: u32 = 0
+var request_was_short = false
+
+def read(address: usize) -> u32:
+    unsafe { return memory.read_u32(address) }
+
+def write(address: usize, value: u32) -> None:
+    unsafe { memory.write_u32(address, value) }
+
+def write_address(place: usize, address: usize) -> None:
+    """Writes an address of 64 bits, the lower half first."""
+    write(place, u32(address & 0xFFFFFFFF))
+    write(place + 4, u32(address >> 32))
+
+def becomes(address: usize, mask: u32, wanted: u32, hundredths: u64) -> bool:
+    """Waits until these bits of a register have the wanted value."""
+    end = bus.ticks() + hundredths
+    while read(address) & mask != wanted:
+        if bus.ticks() >= end:
+            return false
+    return true
+
+def new_pages(count: usize) -> usize:
+    """Empty memory at the start of a page, or 0. Its address is the same for the
+    kernel and for devices."""
+    unsafe:
+        start = usize(phys_alloc_pages(u64(count)))
+        if start == 0 or start + count * PAGE > MAPPED:
+            return 0
+        ptr[u8](start).fill(0, count * PAGE)
+        return start
+
+def add(ring: ptr[Ring], low: u32, high: u32, status: u32, control: u32) -> None:
+    """Writes one entry. The controller may read it as soon as the last number is
+    there."""
+    unsafe:
+        entry = ptr[Entry](ring.value.start) + usize(ring.value.place)
+        entry.value.low = low
+        entry.value.high = high
+        entry.value.status = status
+        entry.value.control = control | ring.value.cycle
+        ring.value.place += 1
+        if ring.value.place == RING_ENTRIES - 1:
+            # The last entry leads back to the first.
+            last = entry + 1
+            last.value.low = u32(ring.value.start)
+            last.value.high = 0
+            last.value.status = 0
+            last.value.control = LINK | TOGGLE | ring.value.cycle
+            ring.value.place = 0
+            ring.value.cycle ^= CYCLE
+
+def next_place(ring: Ring) -> u32:
+    """The address of the next entry, with the bit that it will have."""
+    return u32(ring.start) + ring.place * 16 | ring.cycle
+
+def ring_doorbell(index: usize, device: u32, target: u32) -> None:
+    write(controllers[index].doorbells + usize(device) * 4, target)
+
+def send_order(index: usize, address: u32, control: u32) -> None:
+    add(memory.pointer_to(controllers[index].orders), address, 0, 0, control)
+    controllers[index].sent = controllers[index].sent.wrapping_add(1)
+    ring_doorbell(index, 0, 0)
+
+def is_carried_out(index: usize, number: u32) -> bool:
+    return controllers[index].done.wrapping_sub(number) < 0x80000000
+
+def order(index: usize, address: u32, control: u32) -> bool:
+    """Sends an order and waits until it is carried out, at most for a second."""
+    send_order(index, address, control)
+    number = controllers[index].sent
+    end = bus.ticks() + 100
+    while bus.ticks() < end:
+        look_at_events(index)
+        if is_carried_out(index, number):
+            return controllers[index].order_result == FINE
+    return false
+
+def take_event(index: usize, event: Entry) -> None:
+    kind = event.control >> 10 & 63
+    result = event.status >> 24
+    device = event.control >> 24
+    if kind == ORDER_EVENT:
+        controllers[index].done = controllers[index].done.wrapping_add(1)
+        controllers[index].order_result = result
+        controllers[index].order_device = device
+        return
+    if kind != TRANSFER_EVENT:
+        return
+    endpoint = event.control >> 16 & 31
+    if endpoint == 1:
+        if index == asked_controller and device == asked_device:
+            # After a short answer, the end of the request still follows.
+            if result == SHORT:
+                request_was_short = true
+            else:
+                request_result = result
+        return
+    for number in range(listener_count):
+        if listeners[number].controller == index and listeners[number].device == device and listeners[number].endpoint == endpoint:
+            listeners[number].result = result
+
+def look_at_events(index: usize) -> None:
+    """Goes through everything that the controller has reported."""
+    var is_new = false
+    # Not more than one round, so that this always ends.
+    for count in range(EVENT_ENTRIES):
+        ring = controllers[index].events
+        unsafe:
+            entry = ptr[Entry](ring.start) + usize(ring.place)
+            if entry.value.control & CYCLE != ring.cycle:
+                break
+            take_event(index, entry.value)
+        is_new = true
+        controllers[index].events.place += 1
+        if controllers[index].events.place == EVENT_ENTRIES:
+            controllers[index].events.place = 0
+            controllers[index].events.cycle ^= CYCLE
+    if is_new:
+        ring = controllers[index].events
+        write_address(controllers[index].runtime + EVENT_PLACE, ring.start + usize(ring.place) * 16 | 8)
+
+def place_of(device: bus.Device) -> usize:
+    for number in range(place_count):
+        if places[number].controller == device.controller and places[number].device == device.address:
+            return number
+    assert false
+    return 0
+
+def ask(device: bus.Device, kind: u8, request: u8, value: u16, index: u16, size: usize) -> bool:
+    """Sends a request to the device. If it is one for data, exactly `size` bytes
+    are in `bus.answer` afterwards."""
+    assert size <= bus.LONGEST
+    number = place_of(device)
+    ring = memory.pointer_to(places[number].requests)
+    asked_controller = device.controller
+    asked_device = device.address
+    request_result = 0
+    request_was_short = false
+    low = u32(value) << 16 | u32(request) << 8 | u32(kind)
+    has_answer: u32 = 3 << 16 if size > 0 else 0
+    add(ring, low, u32(size) << 16 | u32(index), 8, SETUP | HAS_DATA_INSIDE | has_answer)
+    if size > 0:
+        data = u32(memory.pointer_to(bus.answer).address)
+        add(ring, data, 0, u32(size), DATA | INWARD | TELL_IF_SHORT)
+    # The empty packet at the end goes the other way.
+    add(ring, 0, 0, 0, END_OF_REQUEST | TELL | (0 if size > 0 else INWARD))
+    ring_doorbell(device.controller, device.address, 1)
+    end = bus.ticks() + 100
+    while request_result == 0 and bus.ticks() < end:
+        look_at_events(device.controller)
+    if request_result == FINE:
+        return not request_was_short
+    # The endpoint stands still after an error, and has to be told where to go on.
+    target = device.address << 24 | u32(1) << 16
+    order(device.controller, 0, target | (STOP_ENDPOINT if request_result == 0 else RESET_ENDPOINT))
+    order(device.controller, next_place(places[number].requests), target | SET_PLACE)
+    return false
+
+def start_description(number: usize, changes: u32) -> usize:
+    """Describes the device as the controller knows it, for an order that changes
+    these parts. The result is the address of the part about the device."""
+    c = controllers[places[number].controller]
+    unsafe:
+        ptr[u8](c.input).fill(0, PAGE)
+        write(c.input + 4, changes)
+        device = c.input + c.context_size
+        ptr[u8](device).copy_from(ptr[u8](places[number].context), c.context_size)
+    return device
+
+def describe_endpoint(address: usize, kind: u32, packet: u32, interval: u32, ring: Ring) -> None:
+    write(address, interval << 16)
+    write(address + 4, packet << 16 | kind << 3 | 3 << 1)  # 3 attempts
+    write(address + 8, next_place(ring))
+    # An average, and for all that is asked regularly, the most at once.
+    write(address + 16, 8 if kind == 4 else packet << 16 | packet)
+
+def join(device: bus.Device) -> bus.Device | None:
+    """Gives the new device an address. The controller chooses it."""
+    index = device.controller
+    if place_count == DEVICES or not order(index, 0, ENABLE_SLOT):
+        return None
+    var joined = device
+    joined.address = controllers[index].order_device
+    # A page for each device: what the controller knows, and the ring.
+    page = new_pages(1)
+    if page == 0:
+        return None
+    number = place_count
+    place_count += 1
+    places[number] = Place(index, joined.address, page, Ring(page + 2048, 0, 1))
+    write_address(controllers[index].device_list + usize(joined.address) * 8, page)
+    about = start_description(number, 3)
+    write(about, 1 << 27 | device.speed << 20 | device.route)
+    write(about + 4, device.plug << 16)
+    write(about + 8, device.translator_plug << 8 | device.translator)
+    joined.packet = 64 if device.speed == bus.HIGH_SPEED else 8
+    requests = about + controllers[index].context_size
+    describe_endpoint(requests, 4, joined.packet, 0, places[number].requests)
+    var works = order(index, u32(controllers[index].input), ADDRESS_DEVICE | joined.address << 24)
+    if works:
+        bus.wait(2)
+        works = ask(joined, 0x80, bus.GET_DESCRIPTOR, 0x0100, 0, 8)
+    packet = u32(bus.answer[7])
+    if works and packet != joined.packet:
+        # Only the device itself knows how much it takes at once.
+        works = packet == 16 or packet == 32 or packet == 64
+        if works:
+            joined.packet = packet
+            endpoint = start_description(number, 2) + controllers[index].context_size
+            describe_endpoint(endpoint, 4, packet, 0, places[number].requests)
+            works = order(index, u32(controllers[index].input), CHANGE_CONTEXT | joined.address << 24)
+    if not works:
+        # Its number can then belong to another device.
+        order(index, 0, DISABLE_SLOT | joined.address << 24)
+        places[number].device = 0
+        return None
+    return joined
+
+def be_hub(hub: bus.Device, plugs: u32, pause: u32) -> bool:
+    """Tells the controller that this device is a hub, so that it can reach slow
+    devices behind it. `pause` is how long the hub needs between two of them."""
+    about = start_description(place_of(hub), 1)
+    write(about, read(about) | 1 << 26)
+    write(about + 4, read(about + 4) & 0x00FFFFFF | plugs << 24)
+    write(about + 8, read(about + 8) | (pause << 16 if hub.speed == bus.HIGH_SPEED else 0))
+    return order(hub.controller, u32(controllers[hub.controller].input), CONFIGURE_ENDPOINT | hub.address << 24)
+
+def listen(device: bus.Device, endpoint: u32, size: u32) -> usize | None:
+    """Asks the device again and again whether it has news of up to 64 bytes."""
+    if listener_count == LISTENERS or size > LARGEST_NEWS or endpoint == 0:
+        return None
+    index = device.controller
+    page = new_pages(1)
+    if page == 0:
+        return None
+    ring = Ring(page, 0, 1)
+    target = endpoint * 2 + 1
+    about = start_description(place_of(device), 1 | u32(1) << target)
+    # The number of the last endpoint, which only grows.
+    last = max(read(about) >> 27, target)
+    write(about, read(about) & 0x07FFFFFF | last << 27)
+    # 2 to the 6th times an eighth of a millisecond, so every 8 milliseconds.
+    describe_endpoint(about + controllers[index].context_size * usize(target), 7, size, 6, ring)
+    if not order(index, u32(controllers[index].input), CONFIGURE_ENDPOINT | device.address << 24):
+        return None
+    number = listener_count
+    listeners[number] = Listener(index, device.address, target, device.plug, ring, page + 2048, size, 0, 0, false, 0)
+    listener_count += 1
+    listen_again(number)
+    return number
+
+def listen_again(number: usize) -> None:
+    listeners[number].result = 0
+    data = listeners[number].data
+    unsafe { ptr[u8](data).fill(0, 8) }
+    add(memory.pointer_to(listeners[number].ring), u32(data), 0, listeners[number].size, NORMAL | TELL | TELL_IF_SHORT)
+    ring_doorbell(listeners[number].controller, listeners[number].device, listeners[number].endpoint)
+
+def is_gone(number: usize) -> bool:
+    """Whether the device no longer answers, or its plug of the controller was
+    pulled."""
+    state = read(plug_register(listeners[number].controller, listeners[number].plug))
+    return listeners[number].errors == bus.MANY_ERRORS or state & IS_CONNECTED == 0 or state & HAS_CHANGED != 0
+
+def repair(number: usize) -> None:
+    """Lets an endpoint go on after an error. This only sends the orders, because
+    interrupts cannot wait."""
+    index = listeners[number].controller
+    target = listeners[number].device << 24 | listeners[number].endpoint << 16
+    send_order(index, 0, target | RESET_ENDPOINT)
+    send_order(index, next_place(listeners[number].ring), target | SET_PLACE)
+    listeners[number].is_in_repair = true
+    listeners[number].repaired_at = controllers[index].sent
+
+def news(number: usize) -> array[u8, 8] | None:
+    """The first 8 bytes of what the device has said since the last call. This does
+    not wait, so that interrupts can use it."""
+    if is_starting:
+        return None
+    look_at_events(listeners[number].controller)
+    if listeners[number].is_in_repair:
+        if is_carried_out(listeners[number].controller, listeners[number].repaired_at):
+            listeners[number].is_in_repair = false
+            listen_again(number)
+        return None
+    result = listeners[number].result
+    if result == 0:
+        return None
+    if result != FINE and result != SHORT:
+        # Often it was a bad moment. Without a device, all moments are bad.
+        if listeners[number].errors < bus.MANY_ERRORS:
+            listeners[number].errors += 1
+            repair(number)
+        return None
+    listeners[number].errors = 0
+    unsafe:
+        data = ptr[array[u8, 8]](listeners[number].data).value
+    listen_again(number)
+    return data
+
+def plugs_of(index: usize) -> u32:
+    return controllers[index].plugs
+
+def plug_register(index: usize, plug: u32) -> usize:
+    """Plugs count from 1."""
+    return controllers[index].registers + FIRST_PLUG + usize(plug - 1) * 16
+
+def look_at_plug(index: usize, plug: u32) -> u32:
+    """The speed of the device in this plug, which then waits for an address, or 0
+    if there is none for this driver. A USB 3 plug counts as two: one for devices
+    up to USB 2, and one for the faster ones."""
+    register = plug_register(index, plug)
+    if read(register) & IS_CONNECTED == 0:
+        return 0
+    if read(register) & IS_ENABLED == 0 or read(register) >> 10 & 15 <= bus.HIGH_SPEED:
+        write(register, read(register) & KEEP | RESET_PLUG)
+        becomes(register, RESET_DONE, RESET_DONE, 50)
+        bus.wait(2)
+    write(register, read(register) & KEEP | ALL_CHANGES)
+    state = read(register)
+    if state & IS_CONNECTED == 0 or state & IS_ENABLED == 0:
+        return 0
+    speed = state >> 10 & 15
+    if speed > bus.HIGH_SPEED:
+        log.line("no driver for the USB 3 device in plug ", u16(plug))
+        return 0
+    return speed
+
+def take_plugs(place: bus.PciDevice) -> None:
+    """In PCs from Intel of about 2012 to 2015, the plugs belong to the USB 2
+    controller until somebody asks for them."""
+    if bus.kind_of(place) == EHCI and place.vendor == bus.INTEL:
+        has_taken_plugs = true
+
+def leave_bios(registers: usize, first: usize) -> None:
+    """Asks the BIOS for the controller (7.1), which it may use for the keyboard."""
+    var place = registers + first * 4
+    # The list of extras has an end, but a damaged one could be a circle.
+    for count in range(64):
+        extra = read(place)
+        if extra & 0xFF == 1:
+            write(place, extra | 1 << 24)
+            becomes(place, 1 << 16, 0, 100)
+            # No more interrupts for the BIOS, and the old ones are forgotten.
+            write(place + 4, read(place + 4) & 0x000E1FEE | 0xE0000000)
+            return
+        step = usize(extra >> 8 & 0xFF)
+        if step == 0:
+            return
+        place += step * 4
+
+def map_registers(address: usize) -> usize:
+    """Where the kernel sees the registers of the device, or 0."""
+    if address + REGISTER_PAGES * PAGE <= MAPPED:
+        return address
+    unsafe:
+        start = virt_reserve_pages(u64(REGISTER_PAGES))
+        if start == 0:
+            return 0
+        for page in range(u64(REGISTER_PAGES)):
+            # Present, writable and not cached.
+            if paging_map_page(start + page * 4096, u64(address) + page * 4096, 0x13) != 0:
+                return 0
+        return usize(start)
+
+def start_controller(place: bus.PciDevice) -> None:
+    if bus.kind_of(place) != XHCI or controller_count == CONTROLLERS:
+        return
+    var address = usize(bus.read_pci(place, 0x10) & 0xFFFFFFF0)
+    if bus.read_pci(place, 0x10) & 6 == 4:
+        address |= usize(bus.read_pci(place, 0x14)) << 32
+    if address == 0:
+        return
+    bus.switch_on(place, bus.MEMORY | bus.OWN_READS)
+    base = map_registers(address)
+    if base == 0:
+        return
+    limits = read(base + 4)
+    extras = read(base + 16)
+    leave_bios(base, usize(extras >> 16))
+    if place.vendor == bus.INTEL:
+        bus.visit_pci(take_plugs)
+        if has_taken_plugs:
+            # All plugs that can be switched, first for USB 3 and then for USB 2.
+            bus.write_pci(place, 0xD8, bus.read_pci(place, 0xDC))
+            bus.write_pci(place, 0xD0, bus.read_pci(place, 0xD4))
+    registers = base + usize(read(base) & 0xFF)
+    write(registers + COMMAND, read(registers + COMMAND) & 0xFFFFFFFE)
+    if not becomes(registers + STATUS, IS_HALTED, IS_HALTED, 10):
+        return
+    write(registers + COMMAND, RESET)
+    # Some need a millisecond of silence now.
+    bus.wait(2)
+    if not becomes(registers + COMMAND, RESET, 0, 100) or not becomes(registers + STATUS, IS_NOT_READY, 0, 100):
+        return
+    # Pages for the list of devices, orders, events, and descriptions.
+    pages = new_pages(4)
+    if pages == 0 or not lend_memory(base, registers, pages):
+        return
+    orders = Ring(pages + PAGE, 0, 1)
+    events = Ring(pages + 2 * PAGE, 0, 1)
+    runtime = base + usize(read(base + 0x18) & 0xFFFFFFE0)
+    doorbells = base + usize(read(base + 0x14) & 0xFFFFFFFC)
+    context_size: usize = 64 if extras & 4 != 0 else 32
+    index = controller_count
+    controllers[index] = Controller(
+        registers, runtime, doorbells, limits >> 24, context_size, pages, pages + 3 * PAGE, orders, events, 0, 0, 0, 0
+    )
+    write(registers + CONFIGURE, limits & 0xFF)
+    write_address(registers + DEVICE_LIST, pages)
+    write_address(registers + ORDERS, usize(next_place(orders)))
+    # The events have one ring, and the table with its address is behind the list.
+    table = pages + 2560
+    write_address(table, events.start)
+    write(table + 8, EVENT_ENTRIES)
+    write(runtime + EVENT_SEGMENTS, 1)
+    write_address(runtime + EVENT_PLACE, events.start | 8)
+    write_address(runtime + EVENT_TABLE, table)
+    # No interrupts: the timer looks for news often enough.
+    write(registers + COMMAND, RUN)
+    if not becomes(registers + STATUS, IS_HALTED, 0, 10):
+        return
+    controller_count += 1
+    for plug in range(u32(1), controllers[index].plugs + 1):
+        register = plug_register(index, plug)
+        if read(register) & HAS_POWER == 0:
+            write(register, read(register) & KEEP | HAS_POWER)
+    log.line("USB 3 controller started, plugs ", u16(controllers[index].plugs))
+
+def lend_memory(base: usize, registers: usize, device_list: usize) -> bool:
+    """Gives the controller the pages that it wants for itself (4.20)."""
+    limits = read(base + 8)
+    count = usize((limits >> 21 & 31) << 5 | limits >> 27)
+    if count == 0:
+        return true
+    if read(registers + PAGE_SIZE) & 1 == 0:
+        return false  # Its pages are larger than ours. No such controller is known.
+    list = new_pages(2)
+    if list == 0:
+        return false
+    for number in range(count):
+        page = new_pages(1)
+        if page == 0:
+            return false
+        write_address(list + number * 8, page)
+    write_address(device_list, list)
+    return true
