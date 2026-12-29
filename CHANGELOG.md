@@ -13,6 +13,7 @@
 - The desktop moved from `kernel/terminal.c` to `kernel/gui.c`; what the two share is in `include/terminal_internal.h`.
 
 ### Fixed
+- The PS/2 mouse, in C and in Temvryn: an old key press or a late answer could be taken for the mouse's settings or movements, so the pointer jumped or stood still. The driver now restarts the mouse with everything else quiet, drops what nobody asked for, and finds the start of a packet again after a pause. Keyboard and mouse interrupts check whose byte is waiting.
 - TCP lost data: it confirmed bytes that did not fit into its 4 KB buffer. It now confirms only what it keeps, tells the sender how much room is left, sends lost packets again, and handles missing, repeated and damaged packets.
 - New tasks started with interrupts off, so the timer stood still while a shell command ran and timeouts in the network code never ended. Task switches can no longer be interrupted halfway.
 - Clicking a window brings it to the front, windows can no longer be moved behind the taskbar, long titles stay inside their buttons, new windows do not open exactly over others, and closing a window gives the keyboard to the next visible one.
