@@ -953,6 +953,9 @@ void usb_init(void)
 		usb_log("USB HID mouse/tablet ready for polling");
 }
 
+/* This driver waits for its device, so it is polled in usb_hid_poll. */
+void usb_tick(void) {}
+
 /* ── Polling ─────────────────────────────────────────────────────── */
 
 void usb_hid_poll(void)

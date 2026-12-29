@@ -4,6 +4,8 @@
 void terminal_init(unsigned long mb2_info_addr);
 void terminal_poll(void);
 void terminal_enqueue_scancode(unsigned char scancode);
+/* The oldest key that nobody has read yet, or -1. For the panic screens. */
+int terminal_dequeue_scancode(void);
 void terminal_write(const char *str);
 void terminal_write_line(const char *str);
 /* Called first thing by the panic handlers: stops output capture (pipes,

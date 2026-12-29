@@ -18953,6 +18953,15 @@ void terminal_enqueue_scancode(unsigned char scancode)
 	scancode_queue_head = next;
 }
 
+int terminal_dequeue_scancode(void)
+{
+	unsigned char scancode;
+	if (scancode_queue_tail == scancode_queue_head) return -1;
+	scancode = scancode_queue[scancode_queue_tail];
+	scancode_queue_tail = (scancode_queue_tail + 1) % SCANCODE_QUEUE_SIZE;
+	return scancode;
+}
+
 void terminal_init(unsigned long mb2_info_addr)
 {
 	enum boot_display_pref boot_display = boot_display_preference(mb2_info_addr);

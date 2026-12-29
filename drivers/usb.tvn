@@ -1,0 +1,450 @@
+"""USB, through controllers of the kind UHCI. They are in PCs from 1996 to about
+2009, and in emulators.
+
+A controller goes through a list of 1024 frames, one per millisecond. Each entry
+points to a queue of transfers in memory, which it works off by itself. The
+driver only writes transfers, and looks later at what has become of them.
+
+This began as the driver of the tiny system in Temvryn's examples.
+
+A USB 2 controller (EHCI) shares its plugs with some of the older kind. Without
+a driver it leaves them all plugs, which is all that a keyboard needs. Hubs work
+as well. There is no driver for USB 3 yet, and what is plugged in later is not
+noticed."""
+import core.cpu as cpu
+import core.memory as memory
+import log
+
+const CONTROLLERS: usize = 8
+const LISTENERS: usize = 8
+const LONGEST: usize = 256
+const PLUGS: u16 = 2
+const DEEPEST_HUB: u32 = 5
+const MANY_ERRORS: u32 = 10
+
+const UHCI: u32 = 0x0C0300
+const EHCI: u32 = 0x0C0320
+
+# The end of a list, and a queue in place of a transfer.
+const END: u32 = 1
+const IS_QUEUE: u32 = 2
+# First everything in one transfer of a queue, then the next.
+const DEPTH_FIRST: u32 = 4
+
+# The state of a transfer.
+const ACTIVE: u32 = 1 << 23
+# Refused, too long, damaged or without an answer. While a transfer is active,
+# this can still change.
+const FAILED: u32 = 0x00760000
+const SLOW: u32 = 1 << 26
+const THREE_TRIES: u32 = 3 << 27
+
+const IN: u32 = 0x69
+const OUT: u32 = 0xE1
+const SETUP: u32 = 0x2D
+
+# The ports of a controller, counted from its first one.
+const COMMAND: u16 = 0
+const STATUS: u16 = 2
+const INTERRUPTS: u16 = 4
+const FRAME: u16 = 6
+const FRAMES: u16 = 8
+const FIRST_PLUG: u16 = 16
+
+# The state of a plug.
+const IS_CONNECTED: u16 = 1
+const IS_ENABLED: u16 = 4
+const IS_SLOW: u16 = 1 << 8
+const RESET: u16 = 1 << 9
+
+# What every device understands.
+const GET_STATUS: u8 = 0
+const CLEAR_FEATURE: u8 = 1
+const SET_FEATURE: u8 = 3
+const SET_ADDRESS: u8 = 5
+const GET_DESCRIPTOR: u8 = 6
+const SET_CONFIGURATION: u8 = 9
+
+@align(16)
+struct Transfer:
+    next: u32
+    state: u32
+    token: u32
+    data: u32
+
+@align(16)
+struct Queue:
+    next: u32
+    first: u32
+
+@align(4096)
+struct Controller:
+    frames: array[u32, 1024]
+    # Every eighth frame starts here, the others at `requests`.
+    listeners: Queue
+    requests: Queue
+    # A request, its data in packets of at least 8 bytes, and the answer.
+    transfers: array[Transfer, 34]
+    request: array[u8, 8]
+    port: u16
+    addresses: u32
+
+# As in include/h
+struct PciDevice:
+    bus: u8
+    slot: u8
+    function: u8
+    vendor: u16
+    device: u16
+    class_code: u8
+    subclass: u8
+    interface: u8
+    interrupt: u8
+    addresses: array[u32, 6]
+
+struct Device:
+    controller: usize
+    address: u32
+    is_slow: bool
+    packet: u32
+    maker: u16
+    product: u16
+
+@align(16)
+struct Listener:
+    transfer: Transfer
+    queue: Queue
+    data: array[u8, 8]
+    errors: u32
+
+# What a controller can be allowed to do.
+const PORTS: u32 = 1
+const MEMORY: u32 = 2
+const OWN_READS: u32 = 4  # It reads and writes memory by itself.
+
+@extern
+def timer_ticks() -> u64:
+    pass
+
+@extern
+def pci_config_read32(bus: u8, slot: u8, function: u8, offset: u8) -> u32:
+    pass
+
+@extern
+def pci_config_write32(bus: u8, slot: u8, function: u8, offset: u8, value: u32) -> None:
+    pass
+
+# The kernel lies in the first 4 GB, where addresses are the same for devices.
+# Each controller takes 8 KB, and one more makes up for the start being anywhere.
+var room: array[u8, 73728] = [0] * 73728
+
+var controller_count: usize = 0
+var listeners: array[Listener, LISTENERS] = [Listener(Transfer(0, 0, 0, 0), Queue(END, END), [0] * 8, 0)] * LISTENERS
+var listener_count: usize = 0
+
+# What the last request has brought.
+var answer: array[u8, LONGEST] = [0] * LONGEST
+
+def ticks() -> u64:
+    """Hundredths of a second since the start."""
+    unsafe { return timer_ticks() }
+
+def wait(steps: u64) -> None:
+    end = ticks() + steps
+    while ticks() < end:
+        cpu.halt()
+
+def controller(index: usize) -> ptr[Controller]:
+    """The lists of a controller, at an address that can be divided by 4096."""
+    first = (memory.pointer_to(room).address + 4095) // 4096 * 4096
+    return ptr[Controller](first) + index
+
+def read_pci(place: PciDevice, register: u32) -> u32:
+    unsafe { return pci_config_read32(place.bus, place.slot, place.function, u8(register)) }
+
+def write_pci(place: PciDevice, register: u32, value: u32) -> None:
+    unsafe { pci_config_write32(place.bus, place.slot, place.function, u8(register), value) }
+
+def switch_on(place: PciDevice, abilities: u32) -> None:
+    # The upper half has notes about errors, and writing 0 leaves them alone.
+    write_pci(place, 4, (read_pci(place, 4) & 0xFFFF) | abilities)
+
+def kind_of(place: PciDevice) -> u32:
+    return u32(place.class_code) << 16 | u32(place.subclass) << 8 | u32(place.interface)
+
+def visit_pci(action: (PciDevice) -> None) -> None:
+    """Calls the function for every device that pci_scan has found."""
+    unsafe:
+        count = ptr[i32](memory.symbol("pci_device_count")).value
+        devices = ptr[PciDevice](memory.symbol("pci_devices"))
+        for index in range(count):
+            action(devices[index])
+
+def u16_at(place: usize) -> u16:
+    return u16(answer[place]) | (u16(answer[place + 1]) << 8)
+
+def token(kind: u32, address: u32, endpoint: u32, is_odd: bool, size: u32) -> u32:
+    # The size is stored as one less, so 0 becomes the largest number.
+    return ((size.wrapping_sub(1) & 0x7FF) << 21) | (u32(1 if is_odd else 0) << 19) | (endpoint << 15) | (address << 8) | kind
+
+def ask(device: Device, kind: u8, request: u8, value: u16, index: u16, size: usize) -> bool:
+    """Sends a request to the device. If it is one for data, exactly `size` bytes
+    are in `answer` afterwards."""
+    assert size <= LONGEST and device.packet >= 8
+    c = controller(device.controller)
+    speed = SLOW if device.is_slow else 0
+    ready = ACTIVE | THREE_TRIES | speed
+    var last: usize = 0
+    unsafe:
+        c.value.request = [
+            kind, request, u8(value & 0xFF), u8(value >> 8), u8(index & 0xFF), u8(index >> 8),
+            u8(size & 0xFF), u8(size >> 8),
+        ]
+        words = u32(memory.pointer_to(c.value.request).address)
+        c.value.transfers[0] = Transfer(0, ready, token(SETUP, device.address, 0, false, 8), words)
+        var done: usize = 0
+        while done < size:
+            last += 1
+            part = min(size - done, usize(device.packet))
+            place = u32(memory.pointer_to(answer).address + done)
+            c.value.transfers[last] = Transfer(
+                0, ready, token(IN, device.address, 0, last % 2 == 1, u32(part)), place
+            )
+            done += part
+        # The empty packet at the end goes the other way.
+        last += 1
+        way = OUT if size > 0 else IN
+        c.value.transfers[last] = Transfer(END, ready, token(way, device.address, 0, true, 0), 0)
+        for number in range(last):
+            next = memory.pointer_to(c.value.transfers[number + 1])
+            c.value.transfers[number].next = u32(next.address) | DEPTH_FIRST
+        c.value.requests.first = u32(memory.pointer_to(c.value.transfers).address)
+    var works = wait_for(c, last)
+    if not works:
+        # The controller may still be in the queue until its next frame.
+        unsafe { c.value.requests.first = END }
+        wait(2)
+    return works
+
+def wait_for(c: ptr[Controller], last: usize) -> bool:
+    """Whether all transfers up to this one have worked, within a second."""
+    end = ticks() + 100
+    while ticks() < end:
+        unsafe:
+            is_done = c.value.transfers[last].state & ACTIVE == 0
+            for number in range(last + 1):
+                state = c.value.transfers[number].state
+                if state & ACTIVE == 0 and state & FAILED != 0:
+                    return false
+            if is_done:
+                return true
+    return false
+
+def listen(device: Device, endpoint: u32, size: u32) -> usize | None:
+    """Asks the device again and again whether it has news of up to 8 bytes."""
+    if listener_count == LISTENERS:
+        return None
+    index = listener_count
+    listener_count += 1
+    c = controller(device.controller)
+    speed = SLOW if device.is_slow else 0
+    unsafe:
+        here = memory.pointer_to(listeners[index])
+        data = u32(memory.pointer_to(here.value.data).address)
+        first = token(IN, device.address, endpoint, false, min(size, 8))
+        here.value.transfer = Transfer(END, ACTIVE | THREE_TRIES | speed, first, data)
+        here.value.queue = Queue(
+            c.value.listeners.next, u32(memory.pointer_to(here.value.transfer).address)
+        )
+        c.value.listeners.next = u32(memory.pointer_to(here.value.queue).address) | IS_QUEUE
+    return index
+
+def listen_again(here: ptr[Listener]) -> None:
+    unsafe:
+        speed = here.value.transfer.state & SLOW
+        here.value.transfer.state = ACTIVE | THREE_TRIES | speed
+        here.value.queue.first = u32(memory.pointer_to(here.value.transfer).address)
+
+def is_gone(index: usize) -> bool:
+    """Whether the device no longer answers, for example because it was unplugged."""
+    return listeners[index].errors == MANY_ERRORS
+
+def news(index: usize) -> array[u8, 8] | None:
+    """What the device has said since the last call. This does not wait, so that
+    interrupts can use it."""
+    here = memory.pointer_to(listeners[index])
+    unsafe:
+        state = here.value.transfer.state
+        if state & ACTIVE != 0:
+            return None
+        if state & FAILED != 0:
+            # Often it was a bad moment. Without a device, all moments are bad.
+            if here.value.errors < MANY_ERRORS:
+                here.value.errors += 1
+                listen_again(here)
+            return None
+        here.value.errors = 0
+        data = here.value.data
+        # Packets are odd and even in turn, so that a lost one is noticed.
+        here.value.transfer.token ^= 1 << 19
+        listen_again(here)
+        return data
+
+def read_port(c: ptr[Controller], register: u16) -> u16:
+    unsafe { return cpu.read_port_u16(c.value.port + register) }
+
+def write_port(c: ptr[Controller], register: u16, value: u16) -> None:
+    unsafe { cpu.write_port_u16(c.value.port + register, value) }
+
+def start_controller(place: PciDevice) -> None:
+    if kind_of(place) != UHCI or controller_count == CONTROLLERS:
+        return
+    port = read_pci(place, 0x20) & 0xFFE0
+    if port == 0:
+        return
+    c = controller(controller_count)
+    controller_count += 1
+    # A BIOS may pretend that this is an old keyboard. That ends now.
+    write_pci(place, 0xC0, 0x8F00)
+    switch_on(place, PORTS | OWN_READS)
+    unsafe:
+        ptr[u8](c).fill(0, (c + 1).address - c.address)
+        c.value.port = u16(port)
+        c.value.requests = Queue(END, END)
+        requests = u32(memory.pointer_to(c.value.requests).address) | IS_QUEUE
+        c.value.listeners = Queue(requests, END)
+        listening = u32(memory.pointer_to(c.value.listeners).address) | IS_QUEUE
+        for number in range(1024):
+            c.value.frames[number] = listening if number % 8 == 0 else requests
+    write_port(c, COMMAND, 2)
+    end = ticks() + 10
+    while read_port(c, COMMAND) & 2 != 0 and ticks() < end:
+        pass
+    # No interrupts: the timer looks for news often enough.
+    write_port(c, INTERRUPTS, 0)
+    write_port(c, FRAME, 0)
+    unsafe:
+        cpu.write_port_u32(c.value.port + FRAMES, u32(memory.pointer_to(c.value.frames).address))
+    write_port(c, STATUS, 0x3F)
+    write_port(c, COMMAND, 0xC1)
+    log.line("USB controller started, port ", u16(port))
+
+def release_plugs(place: PciDevice) -> None:
+    """Resets a USB 2 controller, which then leaves its plugs to the others."""
+    if kind_of(place) != EHCI:
+        return
+    base = usize(read_pci(place, 0x10) & 0xFFFFFFF0)
+    if base == 0 or (read_pci(place, 0x10) & 6 == 4 and read_pci(place, 0x14) != 0):
+        return
+    switch_on(place, MEMORY)
+    unsafe:
+        size = memory.read_u32(base) & 0xFF
+        # The BIOS gives the controller away when it is asked.
+        owner = (memory.read_u32(base + 8) >> 8) & 0xFC
+        if owner >= 0x40 and read_pci(place, owner) & 0xFF == 1:
+            write_pci(place, owner, read_pci(place, owner) | 0x01000000)
+            end = ticks() + 100
+            while read_pci(place, owner) & 0x10000 != 0 and ticks() < end:
+                pass
+            write_pci(place, owner + 4, 0xE0000000)
+        command = ptr[u32](base + usize(size))
+        command.value = command.value & 0xFFFFFFFE
+        # First it finishes what it is doing.
+        end = ticks() + 10
+        while command[1] & 0x1000 == 0 and ticks() < end:
+            pass
+        command.value = 2
+        while command.value & 2 != 0 and ticks() < end + 10:
+            pass
+        command[16] = 0
+
+def set_up(controller_index: usize, is_slow: bool, depth: u32, found: (Device) -> None) -> None:
+    """Gives the new device an address. Until then it answers to 0."""
+    var device = Device(controller_index, 0, is_slow, 8, 0, 0)
+    if not ask(device, 0x80, GET_DESCRIPTOR, 0x0100, 0, 8):
+        return
+    kind, packet = answer[4], answer[7]
+    if packet != 8 and packet != 16 and packet != 32 and packet != 64:
+        return
+    device.packet = u32(packet)
+    c = controller(controller_index)
+    unsafe:
+        if c.value.addresses == 127:
+            return
+        c.value.addresses += 1
+        address = c.value.addresses
+    if not ask(device, 0, SET_ADDRESS, u16(address), 0, 0):
+        return
+    wait(2)
+    device.address = address
+    if not ask(device, 0x80, GET_DESCRIPTOR, 0x0100, 0, 18):
+        return
+    device.maker = u16_at(8)
+    device.product = u16_at(10)
+    # First only the start, which says how long the rest is.
+    if not ask(device, 0x80, GET_DESCRIPTOR, 0x0200, 0, 9):
+        return
+    size = min(usize(u16_at(2)), LONGEST)
+    if size < 9 or not ask(device, 0x80, GET_DESCRIPTOR, 0x0200, 0, size):
+        return
+    configuration = u16(answer[5])
+    if not ask(device, 0, SET_CONFIGURATION, configuration, 0, 0):
+        return
+    # Zeros end the description, whatever was there before.
+    for index in range(size, LONGEST):
+        answer[index] = 0
+    log.line("device of maker ", device.maker)
+    log.line("  product ", device.product)
+    if kind != 9:
+        found(device)
+    elif depth < DEEPEST_HUB:
+        look_behind_hub(device, depth, found)
+
+def look_behind_hub(hub: Device, depth: u32, found: (Device) -> None) -> None:
+    if not ask(hub, 0xA0, GET_DESCRIPTOR, 0x2900, 0, 8):
+        return
+    plugs, delay = u16(answer[2]), u64(answer[5])
+    for plug in range(u16(1), plugs + 1):
+        # Power for the plug.
+        ask(hub, 0x23, SET_FEATURE, 8, plug, 0)
+    wait(delay // 5 + 11)
+    for plug in range(u16(1), plugs + 1):
+        if not ask(hub, 0xA3, GET_STATUS, 0, plug, 4) or u16_at(0) & IS_CONNECTED == 0:
+            continue
+        # The hub ends the reset by itself.
+        ask(hub, 0x23, SET_FEATURE, 4, plug, 0)
+        wait(6)
+        ask(hub, 0x23, CLEAR_FEATURE, 20, plug, 0)
+        ask(hub, 0x23, CLEAR_FEATURE, 16, plug, 0)
+        if ask(hub, 0xA3, GET_STATUS, 0, plug, 4) and u16_at(0) & 2 != 0:
+            set_up(hub.controller, u16_at(0) & 0x200 != 0, depth + 1, found)
+
+def look_at_plug(index: usize, plug: u16, found: (Device) -> None) -> None:
+    c = controller(index)
+    register = FIRST_PLUG + plug * 2
+    if read_port(c, register) & IS_CONNECTED == 0:
+        return
+    write_port(c, register, RESET)
+    wait(6)
+    write_port(c, register, 0)
+    wait(1)
+    # 10 forgets that something was plugged in.
+    write_port(c, register, IS_ENABLED | 10)
+    wait(2)
+    state = read_port(c, register)
+    if state & IS_CONNECTED != 0 and state & IS_ENABLED != 0:
+        set_up(index, state & IS_SLOW != 0, 0, found)
+
+def start(found: (Device) -> None) -> None:
+    """Starts all controllers, and calls the function for each device. Its
+    description is in `answer` then. This needs the clock and interrupts."""
+    visit_pci(start_controller)
+    if controller_count == 0:
+        # Then the BIOS may be the only one who can use the keyboard.
+        return
+    visit_pci(release_plugs)
+    # What is plugged in has a moment to wake up.
+    wait(11)
+    for index in range(controller_count):
+        for plug in range(PLUGS):
+            look_at_plug(index, plug, found)
