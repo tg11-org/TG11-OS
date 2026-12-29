@@ -198,7 +198,7 @@ $(BUILD_DIR)/net.o:  kernel/net.c  Makefile  |  $(BUILD_DIR)
 	$(CC)  $(CFLAGS)  -c  $<  -o  $@
 
 ifdef  TVN
-$(BUILD_DIR)/usb.o:  drivers/usb_input.tvn  drivers/usb.tvn  drivers/log.tvn  drivers/temvryn.toml  Makefile  |  $(BUILD_DIR)
+$(BUILD_DIR)/usb.o:  drivers/usb_input.tvn  drivers/usb.tvn  drivers/usb_bus.tvn  drivers/uhci.tvn  drivers/xhci.tvn  drivers/log.tvn  drivers/temvryn.toml  Makefile  |  $(BUILD_DIR)
 	$(TVN)  build  --target  bare-x64  --object  $<  --output  $@
 else
 $(BUILD_DIR)/usb.o:  drivers/usb.c  Makefile  |  $(BUILD_DIR)
