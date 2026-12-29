@@ -92,14 +92,18 @@ def init() -> None:
 
     configure((settings | 0x10) & 0xFC)  # only the mouse, and no interrupts
     send(COMMAND, 0xA8)
-    if tell_mouse(0xFF):  # start again, which takes up to a second
+    is_there = tell_mouse(0xFF)  # start again, which takes up to a second
+    if is_there:
         read(LONG)
         read(SHORT)
         tell_mouse(0xF6)  # defaults
-        tell_mouse(0xF4)  # send movements
     drop_old_bytes()
 
-    configure(settings | 0x03)  # interrupts 1 and 12
+    # Interrupts 1 and 12. They come first, so that every byte after the last
+    # answer belongs to a movement and is kept.
+    configure(settings | 0x13)
+    if is_there:
+        tell_mouse(0xF4)  # send movements
     send(COMMAND, 0xAE)
 
 @export("mouse_handle_byte")

@@ -68,7 +68,7 @@ static int mouse_tell(unsigned char byte)
    everything after it, so nobody else may speak meanwhile. */
 void mouse_init(void)
 {
-    int settings;
+    int settings, is_there;
 
     if (arch_inb(0x64) == 0xFF) return; /* no such controller */
     mouse_send(0x64, 0xAD); /* the keyboard has to wait */
@@ -81,16 +81,19 @@ void mouse_init(void)
 
     mouse_configure((unsigned char)((settings | 0x10) & 0xFC)); /* only the mouse, no interrupts */
     mouse_send(0x64, 0xA8);
-    if (mouse_tell(0xFF)) /* start again, which takes up to a second */
+    is_there = mouse_tell(0xFF); /* start again, which takes up to a second */
+    if (is_there)
     {
         mouse_read(MOUSE_WAIT_LONG);
         mouse_read(MOUSE_WAIT_SHORT);
         mouse_tell(0xF6); /* defaults */
-        mouse_tell(0xF4); /* send movements */
     }
     mouse_drop_old_bytes();
 
-    mouse_configure((unsigned char)(settings | 0x03)); /* interrupts 1 and 12 */
+    /* Interrupts 1 and 12. They come first, so that every byte after the last
+       answer belongs to a movement and is kept. */
+    mouse_configure((unsigned char)(settings | 0x13));
+    if (is_there) mouse_tell(0xF4); /* send movements */
     mouse_send(0x64, 0xAE);
 }
 
