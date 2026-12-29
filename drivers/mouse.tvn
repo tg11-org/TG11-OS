@@ -1,0 +1,80 @@
+"""The PS/2 mouse: the Temvryn version of mouse.c, with the same functions."""
+import core.cpu as cpu
+
+const DATA: u16 = 0x60
+const COMMAND: u16 = 0x64
+
+var packet: array[u8, 3] = [0, 0, 0]
+var received: usize = 0
+var x: i32 = 0
+var y: i32 = 0
+var buttons: i32 = 0
+
+@export("mouse_get_x")
+def get_x() -> i32:
+    return x
+
+@export("mouse_get_y")
+def get_y() -> i32:
+    return y
+
+@export("mouse_get_buttons")
+def get_buttons() -> i32:
+    return buttons
+
+def wait_for(bit: u8, wanted: u8) -> None:
+    """Waits until a bit of the controller's state has the wanted value, but not forever."""
+    for _ in range(100_000):
+        unsafe:
+            if cpu.read_port_u8(COMMAND) & bit == wanted:
+                return
+
+def send(port: u16, byte: u8) -> None:
+    wait_for(0x02, 0)
+    unsafe { cpu.write_port_u8(port, byte) }
+
+def read() -> u8:
+    wait_for(0x01, 0x01)
+    unsafe { return cpu.read_port_u8(DATA) }
+
+def tell_mouse(byte: u8) -> None:
+    send(COMMAND, 0xD4)  # the next byte goes to the mouse
+    send(DATA, byte)
+    read()  # its answer: understood
+
+@export("mouse_init")
+def init() -> None:
+    send(COMMAND, 0xA8)  # turn on the mouse port
+
+    # Interrupt 12 on, and the clock of the mouse not off
+    send(COMMAND, 0x20)
+    status = (read() | 0x02) & 0xDF
+    send(COMMAND, 0x60)
+    send(DATA, status)
+
+    tell_mouse(0xF6)  # defaults
+    tell_mouse(0xF4)  # send movements
+
+@export("mouse_handle_byte")
+def handle_byte(byte: u8) -> None:
+    # Bit 3 of the first byte is always set: anything else is out of step.
+    if received == 0 and byte & 0x08 == 0:
+        return
+
+    packet[received] = byte
+    received += 1
+    if received < 3:
+        return
+    received = 0
+
+    state = packet[0]
+    var dx = i32(packet[1])
+    var dy = i32(packet[2])
+    if state & 0x10 != 0:
+        dx -= 256
+    if state & 0x20 != 0:
+        dy -= 256
+
+    buttons = i32(state & 0x07)
+    x = x.wrapping_add(dx)
+    y = y.wrapping_sub(dy)  # the mouse counts upwards, the screen downwards
