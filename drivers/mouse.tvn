@@ -4,8 +4,17 @@ import core.cpu as cpu
 const DATA: u16 = 0x60
 const COMMAND: u16 = 0x64
 
+# How often to look for an answer. Each look takes about a microsecond.
+const SHORT: i32 = 100_000
+const LONG: i32 = 1_500_000
+
+@extern
+def timer_ticks() -> u64:
+    pass
+
 var packet: array[u8, 3] = [0, 0, 0]
 var received: usize = 0
+var last_time: u64 = 0
 var x: i32 = 0
 var y: i32 = 0
 var buttons: i32 = 0
@@ -22,41 +31,85 @@ def get_y() -> i32:
 def get_buttons() -> i32:
     return buttons
 
-def wait_for(bit: u8, wanted: u8) -> None:
-    """Waits until a bit of the controller's state has the wanted value, but not forever."""
-    for _ in range(100_000):
+def becomes(bit: u8, wanted: u8, attempts: i32) -> bool:
+    """Waits until a bit of the controller's state has the wanted value, but not
+    forever."""
+    for _ in range(attempts):
         unsafe:
             if cpu.read_port_u8(COMMAND) & bit == wanted:
-                return
+                return true
+    return false
 
 def send(port: u16, byte: u8) -> None:
-    wait_for(0x02, 0)
+    becomes(0x02, 0, SHORT)
     unsafe { cpu.write_port_u8(port, byte) }
 
-def read() -> u8:
-    wait_for(0x01, 0x01)
+def read(attempts: i32) -> u8 | None:
+    if not becomes(0x01, 0x01, attempts):
+        return None
     unsafe { return cpu.read_port_u8(DATA) }
 
-def tell_mouse(byte: u8) -> None:
-    send(COMMAND, 0xD4)  # the next byte goes to the mouse
-    send(DATA, byte)
-    read()  # its answer: understood
+def drop_old_bytes() -> None:
+    """Keys that were pressed before, and answers that nobody read."""
+    for _ in range(64):
+        unsafe:
+            if cpu.read_port_u8(COMMAND) & 0x01 == 0:
+                return
+            cpu.read_port_u8(DATA)
+
+def configure(settings: u8) -> None:
+    send(COMMAND, 0x60)
+    send(DATA, settings)
+
+def tell_mouse(byte: u8) -> bool:
+    """Whether the mouse has understood."""
+    for _ in range(3):
+        send(COMMAND, 0xD4)  # the next byte goes to the mouse
+        send(DATA, byte)
+        for _ in range(8):
+            answer = read(SHORT)
+            if answer is None:
+                return false
+            if answer == 0xFA:
+                return true
+            if answer == 0xFE:
+                break  # it wants to hear that again
+    return false
 
 @export("mouse_init")
 def init() -> None:
-    send(COMMAND, 0xA8)  # turn on the mouse port
-
-    # Interrupt 12 on, and the clock of the mouse not off
+    """Interrupts are off here. An old byte that is taken for an answer would
+    spoil everything after it, so nobody else may speak meanwhile."""
+    unsafe:
+        if cpu.read_port_u8(COMMAND) == 0xFF:
+            return  # no such controller
+    send(COMMAND, 0xAD)  # the keyboard has to wait
+    send(COMMAND, 0xA7)  # and the mouse
+    drop_old_bytes()
     send(COMMAND, 0x20)
-    status = (read() | 0x02) & 0xDF
-    send(COMMAND, 0x60)
-    send(DATA, status)
+    # Without an answer, these are the usual settings.
+    settings = (read(SHORT) ?? 0x45) & 0xCF
 
-    tell_mouse(0xF6)  # defaults
-    tell_mouse(0xF4)  # send movements
+    configure((settings | 0x10) & 0xFC)  # only the mouse, and no interrupts
+    send(COMMAND, 0xA8)
+    if tell_mouse(0xFF):  # start again, which takes up to a second
+        read(LONG)
+        read(SHORT)
+        tell_mouse(0xF6)  # defaults
+        tell_mouse(0xF4)  # send movements
+    drop_old_bytes()
+
+    configure(settings | 0x03)  # interrupts 1 and 12
+    send(COMMAND, 0xAE)
 
 @export("mouse_handle_byte")
 def handle_byte(byte: u8) -> None:
+    # The rest of a packet follows at once. After a fifth of a second it is lost.
+    unsafe { now = timer_ticks() }
+    if now - last_time > 20:
+        received = 0
+    last_time = now
+
     # Bit 3 of the first byte is always set: anything else is out of step.
     if received == 0 and byte & 0x08 == 0:
         return

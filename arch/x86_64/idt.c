@@ -976,9 +976,25 @@ void isr_default_handler(void)
 {
 }
 
+/* Keyboard and mouse share one controller and one place for the next byte, so
+   both interrupts ask it whose byte that is. */
+static void ps2_take_bytes(void)
+{
+	int i;
+	for (i = 0; i < 16; i++)
+	{
+		unsigned char status = arch_inb(0x64);
+		unsigned char byte;
+		if ((status & 0x01) == 0 || status == 0xFF) return;
+		byte = arch_inb(0x60);
+		if ((status & 0x20) != 0) mouse_handle_byte(byte);
+		else terminal_enqueue_scancode(byte);
+	}
+}
+
 void keyboard_interrupt_handler(void)
 {
-	terminal_enqueue_scancode(arch_inb(0x60));
+	ps2_take_bytes();
 	pic_send_eoi(1);
 }
 
@@ -992,7 +1008,7 @@ void timer_interrupt_handler(void)
 
 void mouse_interrupt_handler(void)
 {
-	mouse_handle_byte(arch_inb(0x60));
+	ps2_take_bytes();
 	pic_send_eoi(12);
 }
 
