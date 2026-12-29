@@ -1,0 +1,20 @@
+"""Notes on the serial port."""
+
+@extern
+def serial_putchar(character: u8) -> None:
+    pass
+
+def write(text: str) -> None:
+    for byte in text.encode():
+        unsafe { serial_putchar(byte) }
+
+def hex(number: u32, digits: i32) -> None:
+    for place in range(digits - 1, -1, -1):
+        digit = u8(number >> (place * 4) & 0xF)
+        unsafe { serial_putchar(digit + (48 if digit < 10 else 55)) }  # 0 to 9, A to F
+
+def line(text: str, number: u16) -> None:
+    write("[usb] ")
+    write(text)
+    hex(number, 4)
+    write("\r\n")

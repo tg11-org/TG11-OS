@@ -22,6 +22,7 @@
 #include "terminal.h"
 #include "serial.h"
 #include "mouse.h"
+#include "usb.h"
 #include "elf.h"
 #include "ksym.h"
 #include "memory.h"
@@ -593,11 +594,33 @@ static void panic_poweroff_now(void)
 #define PANIC_SC_R   0x13
 #define PANIC_SC_P   0x19
 
-/* Poll the PS/2 controller with interrupts off. Returns only when the
-   user presses Enter/Esc and allow_return is set. */
+/* Set while a driver in Temvryn has failed: it must not run again. */
+static int panic_without_usb = 0;
+
+/* Returns 1 for a key that ends the panic screen. */
+static int panic_handle_key(unsigned char sc, int allow_return)
+{
+	if (sc == PANIC_SC_F11 || sc == PANIC_SC_R)
+	{
+		terminal_write("Rebooting...\n");
+		panic_reboot_now();
+	}
+	if (sc == PANIC_SC_F12 || sc == PANIC_SC_P)
+	{
+		terminal_write("Powering down...\n");
+		panic_poweroff_now();
+	}
+	return allow_return && (sc == 0x1C || sc == 0x01); /* Enter or Esc */
+}
+
+/* Poll the PS/2 controller and USB keyboards with interrupts off. Returns
+   only when the user presses Enter/Esc and allow_return is set. */
 static void panic_wait_for_keys(int allow_return)
 {
+	unsigned int round = 0;
+
 	arch_disable_interrupts();
+	while (terminal_dequeue_scancode() >= 0) {} /* typed before the fault */
 	for (;;)
 	{
 		unsigned char status = arch_inb(0x64);
@@ -605,21 +628,14 @@ static void panic_wait_for_keys(int allow_return)
 		{
 			unsigned char sc = arch_inb(0x60);
 			/* Bit 5 set: this byte came from the mouse, not the keyboard. */
-			if ((status & 0x20) == 0)
-			{
-				if (sc == PANIC_SC_F11 || sc == PANIC_SC_R)
-				{
-					terminal_write("Rebooting...\n");
-					panic_reboot_now();
-				}
-				if (sc == PANIC_SC_F12 || sc == PANIC_SC_P)
-				{
-					terminal_write("Powering down...\n");
-					panic_poweroff_now();
-				}
-				if (allow_return && (sc == 0x1C || sc == 0x01)) /* Enter or Esc */
-					return;
-			}
+			if ((status & 0x20) == 0 && panic_handle_key(sc, allow_return)) return;
+		}
+		if (!panic_without_usb && ++round % 10000 == 0)
+		{
+			int sc;
+			usb_tick();
+			while ((sc = terminal_dequeue_scancode()) >= 0)
+				if (panic_handle_key((unsigned char)sc, allow_return)) return;
 		}
 		arch_io_wait();
 	}
@@ -671,6 +687,7 @@ void temvryn_error(const char *text, unsigned long size)
 	unsigned long i;
 
 	arch_disable_interrupts();
+	panic_without_usb = 1;
 	terminal_panic_prepare();
 	screen_set_color(0x4F); /* bright white text on red background */
 	screen_clear();
@@ -968,6 +985,7 @@ void keyboard_interrupt_handler(void)
 void timer_interrupt_handler(void)
 {
 	timer_tick_handle_irq();
+	usb_tick();
 	pic_send_eoi(0);
 	task_preempt_tick();
 }

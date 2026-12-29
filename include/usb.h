@@ -3,6 +3,10 @@
 
 void usb_init(void);
 
+/* Called by the timer interrupt, and by the panic screens, which run without
+   it. The driver in Temvryn looks for keys and mouse movements here. */
+void usb_tick(void);
+
 /* Poll USB HID mouse/tablet — call from GUI event loop */
 void usb_hid_poll(void);
 

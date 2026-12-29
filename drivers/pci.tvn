@@ -1,6 +1,7 @@
 """Finds the devices on the PCI bus and reads their settings: the Temvryn
 version of pci.c, with the same functions and variables."""
 import core.cpu as cpu
+import log
 
 const ADDRESS: u16 = 0x0CF8
 const DATA: u16 = 0x0CFC
@@ -25,19 +26,6 @@ var devices: array[Device, MAX_DEVICES] = [Device(0, 0, 0, 0, 0, 0, 0, 0, 0, [0]
 
 @export("pci_device_count")
 var count: i32 = 0
-
-@extern
-def serial_putchar(character: u8) -> None:
-    pass
-
-def log(text: str) -> None:
-    for byte in text.encode():
-        unsafe { serial_putchar(byte) }
-
-def log_hex(number: u32, digits: i32) -> None:
-    for place in range(digits - 1, -1, -1):
-        digit = u8(number >> (place * 4) & 0xF)
-        unsafe { serial_putchar(digit + (48 if digit < 10 else 55)) }  # 0 to 9, A to F
 
 def select(bus: u8, slot: u8, function: u8, offset: u8) -> None:
     address = 0x8000_0000 | u32(bus) << 16 | u32(slot & 0x1F) << 11 | u32(function & 0x07) << 8 | u32(offset & 0xFC)
@@ -69,23 +57,23 @@ def read_device(bus: u8, slot: u8, function: u8) -> Device | None:
         u8(read(bus, slot, function, 0x3C) & 0xFF), addresses)
 
 def log_device(found: Device) -> None:
-    log("[pci] ")
-    log_hex(found.bus, 2)
-    log(":")
-    log_hex(found.slot, 2)
-    log(".")
-    log_hex(found.function, 2)
-    log(" vendor=")
-    log_hex(found.vendor, 4)
-    log(" device=")
-    log_hex(found.device, 4)
-    log(" class=")
-    log_hex(found.class_code, 2)
-    log("/")
-    log_hex(found.subclass, 2)
-    log(" irq=")
-    log_hex(found.interrupt, 2)
-    log("\r\n")
+    log.write("[pci] ")
+    log.hex(found.bus, 2)
+    log.write(":")
+    log.hex(found.slot, 2)
+    log.write(".")
+    log.hex(found.function, 2)
+    log.write(" vendor=")
+    log.hex(found.vendor, 4)
+    log.write(" device=")
+    log.hex(found.device, 4)
+    log.write(" class=")
+    log.hex(found.class_code, 2)
+    log.write("/")
+    log.hex(found.subclass, 2)
+    log.write(" irq=")
+    log.hex(found.interrupt, 2)
+    log.write("\r\n")
 
 def has_more_functions(bus: u8, slot: u8) -> bool:
     return read(bus, slot, 0, 0x0C) & 0x0080_0000 != 0
