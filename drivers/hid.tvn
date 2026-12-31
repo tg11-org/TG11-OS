@@ -68,7 +68,7 @@ def mouse_layout(length: usize) -> Layout | None:
         if item_size == 3:
             item_size = 4
         if head == 0xFE or place + 1 + item_size > length:
-            return None
+            break
         value = number_at(place + 1, item_size)
         place += 1 + item_size
         item = head & 0xFC
@@ -80,6 +80,8 @@ def mouse_layout(length: usize) -> Layout | None:
             count = min(value, 512)
         elif item == REPORT:
             if u8(value & 0xFF) != layout.report:
+                if has_movement(layout):
+                    return layout
                 layout = Layout(u8(value & 0xFF), Field(0, 0), Field(0, 0), Field(0, 0))
                 start = 8
         elif item == USAGE or item == FIRST_USAGE:
@@ -93,6 +95,8 @@ def mouse_layout(length: usize) -> Layout | None:
             depth += 1
         elif item == END_OF_COLLECTION:
             depth = depth - 1 if depth > 0 else 0
+            if depth == 0 and has_movement(layout):
+                return layout
         elif item == INPUT:
             if is_mouse and value & IS_CONSTANT == 0 and usage_count > 0:
                 for index in range(count):
@@ -106,13 +110,14 @@ def mouse_layout(length: usize) -> Layout | None:
                     elif usage == Y and value & IS_RELATIVE != 0:
                         layout.y = field
             start += size * count
-            if is_usable(layout.x) and is_usable(layout.y):
-                return layout
         if item & 0x0C == 0:
             # The usages only count for the next of these items.
             usage_count = 0
             is_range = false
-    return None
+    return layout if has_movement(layout) else None
+
+def has_movement(layout: Layout) -> bool:
+    return is_usable(layout.x) and is_usable(layout.y)
 
 def is_usable(field: Field) -> bool:
     return field.size > 1 and field.size <= 16 and field.start + field.size <= 64

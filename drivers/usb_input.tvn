@@ -168,6 +168,10 @@ def look_at_pointer(index: usize) -> None:
 def usb_tick() -> None:
     """Looks for news. The timer calls this a hundred times per second."""
     if bus.is_busy:
+        # A new keyboard may need the place of a lost one.
+        for index in range(KEYBOARDS):
+            if keyboards[index].is_lost:
+                look_at_keyboard(index)
         return
     for index in range(KEYBOARDS):
         if keyboards[index].owner.address != 0:
