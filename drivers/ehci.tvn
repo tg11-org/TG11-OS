@@ -97,19 +97,19 @@ struct Controller:
     frames: usize
     # A page with the queue for requests.
     page: usize
-    addresses: u32
 
 struct Listener:
     controller: usize
+    # 0 for a free one, which keeps its page.
+    address: u32
     plug: u32
     page: usize
     size: u32
     errors: u32
 
-var controllers: array[Controller, CONTROLLERS] = [Controller(0, 0, 0, 0, 0)] * CONTROLLERS
+var controllers: array[Controller, CONTROLLERS] = [Controller(0, 0, 0, 0)] * CONTROLLERS
 var controller_count: usize = 0
-var listeners: array[Listener, LISTENERS] = [Listener(0, 0, 0, 0, 0)] * LISTENERS
-var listener_count: usize = 0
+var listeners: array[Listener, LISTENERS] = [Listener(0, 0, 0, 0, 0, 0)] * LISTENERS
 
 # Whether there are USB 1 controllers with a driver.
 var can_share = false
@@ -197,12 +197,14 @@ def wait_for(page: usize, last: usize) -> bool:
 
 def listen(device: bus.Device, endpoint: u32, size: u32) -> usize | None:
     """Asks the device again and again whether it has news of up to 64 bytes."""
-    if listener_count == LISTENERS or size > bus.LARGEST_NEWS:
+    var number: usize = 0
+    while number < LISTENERS and listeners[number].address != 0:
+        number += 1
+    if number == LISTENERS or size > bus.LARGEST_NEWS:
         return None
-    page = bus.new_pages(1)
+    page = listeners[number].page if listeners[number].page != 0 else bus.new_pages(1)
     if page == 0:
         return None
-    number = listener_count
     # In the first eighth of the millisecond. The hub needs time to ask a slow
     # device, and has the answer in one of the third to fifth.
     timing: u32 = 0x01 if device.speed == bus.HIGH_SPEED else 0x1C01
@@ -210,13 +212,24 @@ def listen(device: bus.Device, endpoint: u32, size: u32) -> usize | None:
         queue_in(page).value = Queue(
             END, about(device, endpoint, size), translation(device) | timing, 0, END, END, 0, [0] * 5, [0] * 5
         )
-    listeners[number] = Listener(device.controller, device.plug, page, size, 0)
-    listener_count += 1
+    listeners[number] = Listener(device.controller, device.address, device.plug, page, size, 0)
     listen_again(number)
     frames = controllers[device.controller].frames
     for frame in range(number, 1024, 8):
         bus.write(frames + frame * 4, u32(page) | IS_QUEUE)
     return number
+
+def forget(device: bus.Device) -> None:
+    """Stops asking a device that is gone, so that another can take its place."""
+    for number in range(LISTENERS):
+        if listeners[number].controller == device.controller and listeners[number].address == device.address:
+            frames = controllers[device.controller].frames
+            for frame in range(number, 1024, 8):
+                bus.write(frames + frame * 4, END)
+            listeners[number].address = 0
+    # The controller may still be in the queue until its next frame.
+    bus.wait(2)
+    bus.is_taken[device.address] = false
 
 def listen_again(number: usize) -> None:
     page = listeners[number].page
@@ -252,12 +265,14 @@ def news(number: usize) -> array[u8, 8] | None:
     listen_again(number)
     return data
 
-def new_address(index: usize) -> u32:
-    """A number for the next device, or 0 if there is none left."""
-    if controllers[index].addresses == 127:
-        return 0
-    controllers[index].addresses += 1
-    return controllers[index].addresses
+def has_changed(index: usize, plug: u32) -> bool:
+    """Whether something was plugged in or pulled out since the last call."""
+    register = plug_register(index, plug)
+    state = bus.read(register)
+    if state & HAS_CHANGED == 0:
+        return false
+    bus.write(register, state & ~ALL_CHANGES | HAS_CHANGED)
+    return true
 
 def plugs_of(index: usize) -> u32:
     return controllers[index].plugs
@@ -322,7 +337,7 @@ def start_controller(place: bus.PciDevice) -> None:
     if pages == 0:
         return
     index = controller_count
-    controllers[index] = Controller(registers, limits & 15, pages, pages + bus.PAGE, 0)
+    controllers[index] = Controller(registers, limits & 15, pages, pages + bus.PAGE)
     for frame in range(usize(1024)):
         bus.write(pages + frame * 4, END)
     # No interrupts: the timer looks for news often enough.

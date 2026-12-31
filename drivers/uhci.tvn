@@ -12,7 +12,7 @@ import log
 import usb_bus as bus
 
 const CONTROLLERS: usize = 8
-const LISTENERS: usize = 8
+const LISTENERS: usize = 16
 const PLUGS: u16 = 2
 
 const UHCI: u32 = 0x0C0300
@@ -45,6 +45,7 @@ const FIRST_PLUG: u16 = 16
 
 # The state of a plug.
 const IS_CONNECTED: u16 = 1
+const HAS_CHANGED: u16 = 2
 const IS_ENABLED: u16 = 4
 const IS_SLOW: u16 = 1 << 8
 const RESET: u16 = 1 << 9
@@ -71,7 +72,6 @@ struct Controller:
     transfers: array[Transfer, 34]
     request: array[u8, 8]
     port: u16
-    addresses: u32
 
 @align(16)
 struct Listener:
@@ -79,13 +79,16 @@ struct Listener:
     queue: Queue
     data: array[u8, 8]
     errors: u32
+    controller: usize
+    # 0 for a free one, which stays in the list of its controller.
+    address: u32
 
 # The kernel lies in the first 4 GB, where addresses are the same for devices.
 # Each controller takes 8 KB, and one more makes up for the start being anywhere.
 var room: array[u8, 73728] = [0] * 73728
 
 var controller_count: usize = 0
-var listeners: array[Listener, LISTENERS] = [Listener(Transfer(0, 0, 0, 0), Queue(END, END), [0] * 8, 0)] * LISTENERS
+var listeners: array[Listener, LISTENERS] = [Listener(Transfer(0, 0, 0, 0), Queue(END, END), [0] * 8, 0, 0, 0)] * LISTENERS
 var listener_count: usize = 0
 
 def controller(index: usize) -> ptr[Controller]:
@@ -152,22 +155,43 @@ def wait_for(c: ptr[Controller], last: usize) -> bool:
 
 def listen(device: bus.Device, endpoint: u32, size: u32) -> usize | None:
     """Asks the device again and again whether it has news of up to 8 bytes."""
-    if listener_count == LISTENERS:
+    var index = listener_count
+    for number in range(listener_count):
+        if listeners[number].address == 0 and listeners[number].controller == device.controller:
+            index = number
+    if index == LISTENERS:
         return None
-    index = listener_count
-    listener_count += 1
+    is_new = index == listener_count
+    if is_new:
+        listener_count += 1
     c = controller(device.controller)
     speed = SLOW if device.speed == bus.LOW_SPEED else 0
     unsafe:
         here = memory.pointer_to(listeners[index])
         data = u32(memory.pointer_to(here.value.data).address)
         first = token(IN, device.address, endpoint, false, min(size, 8))
+        here.value.errors = 0
+        here.value.controller = device.controller
+        here.value.address = device.address
         here.value.transfer = Transfer(END, ACTIVE | THREE_TRIES | speed, first, data)
+        if not is_new:
+            here.value.queue.first = u32(memory.pointer_to(here.value.transfer).address)
+            return index
         here.value.queue = Queue(
             c.value.listeners.next, u32(memory.pointer_to(here.value.transfer).address)
         )
         c.value.listeners.next = u32(memory.pointer_to(here.value.queue).address) | IS_QUEUE
     return index
+
+def forget(device: bus.Device) -> None:
+    """Stops asking a device that is gone, so that another can take its place."""
+    for number in range(listener_count):
+        if listeners[number].controller == device.controller and listeners[number].address == device.address:
+            listeners[number].queue.first = END
+            listeners[number].address = 0
+    # The controller may still be in the queue until its next frame.
+    bus.wait(2)
+    bus.is_taken[device.address] = false
 
 def listen_again(here: ptr[Listener]) -> None:
     unsafe:
@@ -239,14 +263,15 @@ def start_controller(place: bus.PciDevice) -> None:
     write_port(c, COMMAND, 0xC1)
     log.line("USB controller started, port ", u16(port))
 
-def new_address(index: usize) -> u32:
-    """A number for the next device, or 0 if there is none left."""
+def has_changed(index: usize, plug: u16) -> bool:
+    """Whether something was plugged in or pulled out since the last call."""
     c = controller(index)
-    unsafe:
-        if c.value.addresses == 127:
-            return 0
-        c.value.addresses += 1
-        return c.value.addresses
+    register = FIRST_PLUG + plug * 2
+    state = read_port(c, register)
+    if state & HAS_CHANGED == 0:
+        return false
+    write_port(c, register, state)
+    return true
 
 def look_at_plug(index: usize, plug: u16) -> u32:
     """The speed of the device in this plug, which then waits for an address, or 0."""

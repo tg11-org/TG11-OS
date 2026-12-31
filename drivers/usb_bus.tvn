@@ -70,6 +70,10 @@ def timer_ticks() -> u64:
     pass
 
 @extern
+def task_yield() -> None:
+    pass
+
+@extern
 def pci_config_read32(bus: u8, slot: u8, function: u8, offset: u8) -> u32:
     pass
 
@@ -80,6 +84,11 @@ def pci_config_write32(bus: u8, slot: u8, function: u8, offset: u8, value: u32) 
 # What the last request has brought.
 var answer: array[u8, LONGEST] = [0] * LONGEST
 
+# While devices are set up, the timer keeps away from them.
+var is_busy = true
+
+var is_taken: array[bool, 128] = [false] * 128
+
 def ticks() -> u64:
     """Hundredths of a second since the start."""
     unsafe { return timer_ticks() }
@@ -88,6 +97,16 @@ def wait(steps: u64) -> None:
     end = ticks() + steps
     while ticks() < end:
         cpu.halt()
+        unsafe { task_yield() }
+
+def new_address() -> u32:
+    """A number for the next device on USB 1 or 2, or 0 if there is none left. A
+    USB 3 controller chooses the numbers itself."""
+    for number in range(1, 128):
+        if not is_taken[number]:
+            is_taken[number] = true
+            return u32(number)
+    return 0
 
 def read_pci(place: PciDevice, register: u32) -> u32:
     unsafe { return pci_config_read32(place.bus, place.slot, place.function, u8(register)) }
