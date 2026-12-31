@@ -63,13 +63,13 @@ struct Pointer:
     buttons: i32
 
 # How mice report in the simple mode for the BIOS.
-var simple = hid.Layout(0, hid.Field(0, 3), hid.Field(8, 8), hid.Field(16, 8))
+var simple = hid.Layout(0, [hid.Field(0, 1), hid.Field(1, 1), hid.Field(2, 1)], hid.Field(8, 8), hid.Field(16, 8))
 
 # What the device says about itself, while others are asked more.
 var description: array[u8, DESCRIPTION] = [0] * DESCRIPTION
 
 var keyboards: array[Keyboard, KEYBOARDS] = [Keyboard(Owner(0, 0, 0), 0, false, [0] * 8, 0, 0)] * KEYBOARDS
-var pointers: array[Pointer, POINTERS] = [Pointer(Owner(0, 0, 0), 0, false, hid.Layout(0, hid.Field(0, 0), hid.Field(0, 0), hid.Field(0, 0)), 0)] * POINTERS
+var pointers: array[Pointer, POINTERS] = [Pointer(Owner(0, 0, 0), 0, false, hid.Layout(0, [hid.Field(0, 0)] * 3, hid.Field(0, 0), hid.Field(0, 0)), 0)] * POINTERS
 
 # Where the tablet is, how far the mice have moved, and how much of that the
 # desktop has taken.
@@ -160,7 +160,7 @@ def look_at_pointer(index: usize) -> None:
         if layout.report != 0 and news[0] != layout.report:
             return  # About something else, such as the battery.
         is_tablet = false
-        pointers[index].buttons = i32(hid.bits(news, layout.buttons))
+        pointers[index].buttons = hid.buttons_down(news, layout)
         moved_x = moved_x.wrapping_add(hid.signed_bits(news, layout.x))
         moved_y = moved_y.wrapping_add(hid.signed_bits(news, layout.y))
 

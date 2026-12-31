@@ -26,6 +26,9 @@ const X: u32 = 0x0001_0030
 const Y: u32 = 0x0001_0031
 const FIRST_BUTTON: u32 = 0x0009_0001
 
+# Left, right, middle.
+const BUTTONS: usize = 3
+
 const IS_CONSTANT: u32 = 1
 const IS_RELATIVE: u32 = 4
 
@@ -38,7 +41,7 @@ struct Field:
 struct Layout:
     # The number in the first byte of the right reports, or 0 if there is only one.
     report: u8
-    buttons: Field
+    buttons: array[Field, 3]
     x: Field
     y: Field
 
@@ -51,7 +54,7 @@ def number_at(place: usize, size: usize) -> u32:
 def mouse_layout(length: usize) -> Layout | None:
     """Looks for a mouse in the description in `bus.answer`. Only movement in the
     first 8 bytes of a report counts, because the drivers keep no more."""
-    var layout = Layout(0, Field(0, 0), Field(0, 0), Field(0, 0))
+    var layout = Layout(0, [Field(0, 0)] * BUTTONS, Field(0, 0), Field(0, 0))
     var usages: array[u32, USAGES] = [0] * USAGES
     var usage_count: usize = 0
     var is_range = false
@@ -82,7 +85,7 @@ def mouse_layout(length: usize) -> Layout | None:
             if u8(value & 0xFF) != layout.report:
                 if has_movement(layout):
                     return layout
-                layout = Layout(u8(value & 0xFF), Field(0, 0), Field(0, 0), Field(0, 0))
+                layout = Layout(u8(value & 0xFF), [Field(0, 0)] * BUTTONS, Field(0, 0), Field(0, 0))
                 start = 8
         elif item == USAGE or item == FIRST_USAGE:
             if usage_count < USAGES:
@@ -103,8 +106,10 @@ def mouse_layout(length: usize) -> Layout | None:
                     last = u32(usage_count) - 1
                     usage = usages[last] + index if is_range else usages[min(index, last)]
                     field = Field(start + index * size, size)
-                    if usage == FIRST_BUTTON:
-                        layout.buttons = Field(field.start, min(count - index, 3))
+                    if usage >= FIRST_BUTTON and usage < FIRST_BUTTON + u32(BUTTONS):
+                        button = usize(usage - FIRST_BUTTON)
+                        if layout.buttons[button].size == 0:
+                            layout.buttons[button] = field
                     elif usage == X and value & IS_RELATIVE != 0:
                         layout.x = field
                     elif usage == Y and value & IS_RELATIVE != 0:
@@ -129,6 +134,14 @@ def bits(report: array[u8, 8], field: Field) -> u32:
     if field.size == 0 or field.start + field.size > 64:
         return 0
     return u32(all >> field.start & ((u64(1) << field.size) - 1))
+
+def buttons_down(report: array[u8, 8], layout: Layout) -> i32:
+    """One bit for each button."""
+    var down: i32 = 0
+    for button in range(BUTTONS):
+        if bits(report, layout.buttons[button]) != 0:
+            down |= i32(1) << button
+    return down
 
 def signed_bits(report: array[u8, 8], field: Field) -> i32:
     number = i32(bits(report, field))
