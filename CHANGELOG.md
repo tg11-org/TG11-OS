@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Newer computers: the picture may be above 4 GiB, the timer in the CPU takes over when the PIT is switched off, and a missing serial port no longer costs time. The ISO also starts through UEFI when it is built on a computer with GRUB's UEFI files (`grub-efi-amd64-bin` on Ubuntu). Secure Boot has to be off.
 - The PS/2 mouse driver and the PCI scan also exist in Temvryn (`drivers/mouse.tvn`, `drivers/pci.tvn`). `make TVN=temvryn` builds the system with them; without `TVN`, the C files are used as before. If a check in a Temvryn driver fails, a red screen shows the file and line.
 - USB in Temvryn (`drivers/usb.tvn`, `drivers/usb_input.tvn`, `drivers/uhci.tvn`), also chosen with `make TVN=temvryn`: keyboards, mice and the QEMU tablet, also several at once and behind a hub, on all UHCI controllers and next to a USB 2 controller. The keyboard also works on the panic screens. The C driver still has one mouse or tablet. USB 2 controllers (EHCI, `drivers/ehci.tvn`) that do not share their plugs, as in PCs of about 2009 to 2015, and USB 3 controllers (xHCI, `drivers/xhci.tvn`) work as well, for devices up to USB 2: faster ones such as disks have no driver. Devices plugged in later are not noticed.
 - Desktop: windows have a minimize button, and the taskbar works: clicking a window's button shows it, brings it to the front, or minimizes it when it is already active.

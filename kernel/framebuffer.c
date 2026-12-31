@@ -1,5 +1,6 @@
 #include "framebuffer.h"
 #include "arch.h"
+#include "memory.h"
 
 #define MB2_TAG_END         0
 #define MB2_TAG_FRAMEBUFFER 8
@@ -37,6 +38,11 @@ static unsigned int fb_boot_h = 0;
 static unsigned int fb_boot_bpp = 0;
 static int fb_mode_source = 0; /* 0=bootloader, 1=kernel-vbe */
 
+#define FIRST_4_GIB 0x100000000ULL
+#define LARGEST_MODE_BYTES (1920UL * 1080UL * 4UL)
+#define IA32_PAT 0x277UL
+#define PAGE_FLAG_PAT 0x80UL /* in an entry for 4 KiB */
+
 #define VBE_DISPI_IOPORT_INDEX 0x01CE
 #define VBE_DISPI_IOPORT_DATA  0x01CF
 
@@ -63,6 +69,29 @@ static void vbe_dispi_write(unsigned short index, unsigned short value)
 {
 	arch_outw(VBE_DISPI_IOPORT_INDEX, index);
 	arch_outw(VBE_DISPI_IOPORT_DATA, value);
+}
+
+/* Newer computers often have the picture above 4 GiB, which the startup code
+ * does not map. The result is the address to draw to, or 0. */
+static unsigned long long map_high_framebuffer(unsigned long long phys, unsigned long bytes)
+{
+	unsigned long pages = (bytes + MEMORY_PAGE_SIZE - 1) / MEMORY_PAGE_SIZE;
+	unsigned long start;
+	unsigned long i;
+
+	if ((phys & (MEMORY_PAGE_SIZE - 1)) != 0) return 0;
+	start = (unsigned long)virt_reserve_pages(pages);
+	if (start == 0) return 0;
+
+	/* Entry 4 of the page attribute table becomes "write combining": without it,
+	 * every pixel would be sent on its own. All CPUs with 64 bits have the table. */
+	arch_wrmsr(IA32_PAT, (arch_rdmsr(IA32_PAT) & ~(0xFFUL << 32)) | (0x01UL << 32));
+	for (i = 0; i < pages; i++)
+	{
+		if (paging_map_page(start + i * MEMORY_PAGE_SIZE, (unsigned long)phys + i * MEMORY_PAGE_SIZE,
+			PAGE_FLAG_WRITABLE | PAGE_FLAG_PAT) != 0) return 0;
+	}
+	return start;
 }
 
 static int vbe_dispi_present(void)
@@ -111,6 +140,15 @@ void framebuffer_init(unsigned long mb2_info_addr)
 			fb_mode_source = 0;
 		}
 		offset += (tag->size + 7) & ~7u;
+	}
+
+	if (fb_available && fb_addr + (unsigned long long)fb_pitch * fb_h > FIRST_4_GIB)
+	{
+		/* A virtual machine may switch to a larger picture later. */
+		unsigned long bytes = (unsigned long)fb_pitch * fb_h;
+		if (bytes < LARGEST_MODE_BYTES && vbe_dispi_present()) bytes = LARGEST_MODE_BYTES;
+		fb_addr = map_high_framebuffer(fb_addr, bytes);
+		if (fb_addr == 0) fb_available = 0;
 	}
 }
 

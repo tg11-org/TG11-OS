@@ -21,7 +21,9 @@ static int serial_is_transmit_empty(void)
 
 int serial_can_read(void)
 {
-	return (inb(COM1_PORT + 5) & 0x01) != 0;
+	unsigned char status = inb(COM1_PORT + 5);
+	/* A computer without a serial port reads as all ones. */
+	return status != 0xFF && (status & 0x01) != 0;
 }
 
 int serial_try_read(char *out_char)
