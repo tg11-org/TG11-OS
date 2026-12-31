@@ -36,6 +36,7 @@ static unsigned int fb_type = 0;
 static unsigned int fb_boot_w = 0;
 static unsigned int fb_boot_h = 0;
 static unsigned int fb_boot_bpp = 0;
+static unsigned long fb_mapped = 0; /* bytes, or 0 if all is mapped anyway */
 static int fb_mode_source = 0; /* 0=bootloader, 1=kernel-vbe */
 
 #define FIRST_4_GIB 0x100000000ULL
@@ -116,6 +117,7 @@ void framebuffer_init(unsigned long mb2_info_addr)
 	fb_boot_h = 0;
 	fb_boot_bpp = 0;
 	fb_mode_source = 0;
+	fb_mapped = 0;
 
 	if (mb2_info_addr == 0) return;
 
@@ -149,6 +151,7 @@ void framebuffer_init(unsigned long mb2_info_addr)
 		if (bytes < LARGEST_MODE_BYTES && vbe_dispi_present()) bytes = LARGEST_MODE_BYTES;
 		fb_addr = map_high_framebuffer(fb_addr, bytes);
 		if (fb_addr == 0) fb_available = 0;
+		fb_mapped = bytes;
 	}
 }
 
@@ -192,6 +195,7 @@ int framebuffer_try_set_mode(unsigned int width, unsigned int height, unsigned i
 	unsigned short rw, rh, rb;
 	if (!fb_available || fb_type != 1) return 0;
 	if (!(bpp == 24 || bpp == 32)) return 0;
+	if (fb_mapped != 0 && (unsigned long)width * height * (bpp / 8u) > fb_mapped) return 0;
 	if (!vbe_dispi_present()) return 0;
 
 	vbe_dispi_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
