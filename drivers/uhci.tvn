@@ -239,26 +239,14 @@ def start_controller(place: bus.PciDevice) -> None:
     write_port(c, COMMAND, 0xC1)
     log.line("USB controller started, port ", u16(port))
 
-def join(device: bus.Device) -> bus.Device | None:
-    """Gives the new device an address. Until then it answers to 0."""
-    var joined = device
-    if not ask(joined, 0x80, bus.GET_DESCRIPTOR, 0x0100, 0, 8):
-        return None
-    packet = bus.answer[7]
-    if packet != 8 and packet != 16 and packet != 32 and packet != 64:
-        return None
-    joined.packet = u32(packet)
-    c = controller(device.controller)
+def new_address(index: usize) -> u32:
+    """A number for the next device, or 0 if there is none left."""
+    c = controller(index)
     unsafe:
         if c.value.addresses == 127:
-            return None
+            return 0
         c.value.addresses += 1
-        address = c.value.addresses
-    if not ask(joined, 0, bus.SET_ADDRESS, u16(address), 0, 0):
-        return None
-    bus.wait(2)
-    joined.address = address
-    return joined
+        return c.value.addresses
 
 def look_at_plug(index: usize, plug: u16) -> u32:
     """The speed of the device in this plug, which then waits for an address, or 0."""

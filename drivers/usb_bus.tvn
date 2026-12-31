@@ -4,7 +4,17 @@ import core.cpu as cpu
 import core.memory as memory
 
 const LONGEST: usize = 256
+const LARGEST_NEWS: u32 = 64
 const MANY_ERRORS: u32 = 10
+
+const PAGE: usize = 4096
+const REGISTER_PAGES: usize = 16
+const MAPPED: usize = 0x1_0000_0000  # The kernel sees this much memory directly.
+
+# The kinds of controllers: USB 1, USB 2 and USB 3.
+const OLD: u32 = 1
+const FAST: u32 = 2
+const MODERN: u32 = 3
 
 # How fast a device talks, with the numbers of a USB 3 controller.
 const FULL_SPEED: u32 = 1
@@ -35,16 +45,15 @@ struct PciDevice:
     addresses: array[u32, 6]
 
 struct Device:
-    # On a USB 3 controller, or on one of the kind UHCI.
-    is_modern: bool
+    kind: u32  # of the controller
     controller: usize
     address: u32
     speed: u32
     packet: u32
     maker: u16
     product: u16
-    # Only a USB 3 controller wants to know where the device is: the plug of the
-    # controller, and the plugs of the hubs behind it, 4 bits for each.
+    # Where the device is: the plug of the controller, and for USB 3 the plugs of
+    # the hubs behind it, 4 bits for each.
     plug: u32
     route: u32
     # The hub that translates for a slow device, and its plug, or 0.
@@ -103,3 +112,65 @@ def visit_pci(action: (PciDevice) -> None) -> None:
 
 def u16_at(place: usize) -> u16:
     return u16(answer[place]) | (u16(answer[place + 1]) << 8)
+
+@extern
+def phys_alloc_pages(count: u64) -> u64:
+    pass
+
+@extern
+def virt_reserve_pages(count: u64) -> u64:
+    pass
+
+@extern
+def paging_map_page(address: u64, physical: u64, flags: u64) -> i32:
+    pass
+
+def read(address: usize) -> u32:
+    unsafe { return memory.read_u32(address) }
+
+def write(address: usize, value: u32) -> None:
+    unsafe { memory.write_u32(address, value) }
+
+def becomes(address: usize, mask: u32, wanted: u32, hundredths: u64) -> bool:
+    """Waits until these bits of a register have the wanted value."""
+    end = ticks() + hundredths
+    while read(address) & mask != wanted:
+        if ticks() >= end:
+            return false
+    return true
+
+def new_pages(count: usize) -> usize:
+    """Empty memory at the start of a page, or 0. Its address is the same for the
+    kernel and for devices."""
+    unsafe:
+        start = usize(phys_alloc_pages(u64(count)))
+        if start == 0 or start + count * PAGE > MAPPED:
+            return 0
+        ptr[u8](start).fill(0, count * PAGE)
+        return start
+
+def map_registers(address: usize) -> usize:
+    """Where the kernel sees the registers of the device, or 0."""
+    if address + REGISTER_PAGES * PAGE <= MAPPED:
+        return address
+    unsafe:
+        start = virt_reserve_pages(u64(REGISTER_PAGES))
+        if start == 0:
+            return 0
+        for page in range(u64(REGISTER_PAGES)):
+            # Present, writable and not cached.
+            if paging_map_page(start + page * 4096, u64(address) + page * 4096, 0x13) != 0:
+                return 0
+        return usize(start)
+
+def registers_of(place: PciDevice) -> usize:
+    """Switches the device on. The result is where the kernel sees its registers,
+    or 0."""
+    start = read_pci(place, 0x10)
+    var address = usize(start & 0xFFFFFFF0)
+    if start & 6 == 4:
+        address |= usize(read_pci(place, 0x14)) << 32
+    if address == 0:
+        return 0
+    switch_on(place, MEMORY | OWN_READS)
+    return map_registers(address)
