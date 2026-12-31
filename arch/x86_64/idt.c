@@ -1002,7 +1002,7 @@ void timer_interrupt_handler(void)
 {
 	timer_tick_handle_irq();
 	usb_tick();
-	pic_send_eoi(0);
+	if (!timer_end_of_interrupt()) pic_send_eoi(0);
 	task_preempt_tick();
 }
 
