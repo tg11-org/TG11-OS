@@ -3,6 +3,10 @@
 
 void usb_init(void);
 
+/* Called again and again by the idle loop. The driver in Temvryn notices here
+   what was plugged in or pulled out. */
+void usb_watch(void);
+
 /* Called by the timer interrupt, and by the panic screens, which run without
    it. The driver in Temvryn looks for keys and mouse movements here. */
 void usb_tick(void);

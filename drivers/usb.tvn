@@ -3,7 +3,10 @@ address, and looks behind hubs. uhci.tvn, ehci.tvn and xhci.tvn talk to the
 controllers for USB 1, 2 and 3.
 
 A USB 2 controller that shares its plugs with older ones leaves them all plugs,
-which is all that a keyboard needs. What is plugged in later is not noticed."""
+which is all that a keyboard needs.
+
+Later, `watch` notices what is plugged in and pulled out. The controllers know
+that about their own plugs, and hubs report it like a keyboard reports keys."""
 import ehci
 import log
 import uhci
@@ -11,10 +14,30 @@ import usb_bus as bus
 import xhci
 
 const DEEPEST_HUB: u32 = 5
+const DEVICES: usize = 32
+const HUBS: usize = 8
+
+# In hundredths of a second.
+const BETWEEN_LOOKS: u64 = 20
+const UNTIL_STEADY: u64 = 10
+
+struct Hub:
+    device: bus.Device
+    depth: u32
+    plugs: u16
+    listener: usize
+    # One bit for the hub, and then one for each plug.
+    changes: u32
 
 # Listeners have numbers from here on, by the kind of their controller.
 const FAST_LISTENERS: usize = 100
 const MODERN_LISTENERS: usize = 200
+
+# All devices that have an address. The others here have the address 0.
+var devices: array[bus.Device, DEVICES] = [bus.Device(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)] * DEVICES
+var hubs: array[Hub, HUBS] = [Hub(bus.Device(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 0, 0, 0, 0)] * HUBS
+
+var next_look: u64 = 0
 
 def ask(device: bus.Device, kind: u8, request: u8, value: u16, index: u16, size: usize) -> bool:
     """Sends a request to the device. If it is one for data, exactly `size` bytes
@@ -65,25 +88,69 @@ def join(device: bus.Device) -> bus.Device | None:
     if packet != 8 and packet != 16 and packet != 32 and packet != 64:
         return None
     joined.packet = u32(packet)
-    index = device.controller
-    address = ehci.new_address(index) if device.kind == bus.FAST else uhci.new_address(index)
-    if address == 0 or not ask(joined, 0, bus.SET_ADDRESS, u16(address), 0, 0):
+    address = bus.new_address()
+    if address == 0:
+        return None
+    if not ask(joined, 0, bus.SET_ADDRESS, u16(address), 0, 0):
+        bus.is_taken[address] = false
         return None
     bus.wait(2)
     joined.address = address
     return joined
 
+def is_same(one: bus.Device, other: bus.Device) -> bool:
+    return one.kind == other.kind and one.controller == other.controller and one.address == other.address
+
+def forget(device: bus.Device) -> None:
+    for index in range(HUBS):
+        if hubs[index].device.address != 0 and is_same(hubs[index].device, device):
+            hubs[index].device.address = 0
+    for index in range(DEVICES):
+        if devices[index].address != 0 and is_same(devices[index], device):
+            devices[index].address = 0
+    if device.kind == bus.MODERN:
+        xhci.forget(device)
+    elif device.kind == bus.FAST:
+        ehci.forget(device)
+    else:
+        uhci.forget(device)
+
+def forget_plug(gone: bus.Device, depth: u32, lost: (bus.Device) -> None) -> None:
+    """Forgets the device in this plug, and all that are behind it if it was a hub."""
+    mask = (u32(1) << (depth * 4)) - 1
+    for index in range(DEVICES):
+        device = devices[index]
+        if device.address == 0 or device.kind != gone.kind or device.controller != gone.controller:
+            continue
+        if device.plug == gone.plug and device.route & mask == gone.route:
+            log.line("lost the device of maker ", device.maker)
+            lost(device)
+            forget(device)
+
 def set_up(new: bus.Device, depth: u32, found: (bus.Device) -> None) -> bool:
     """Gives the new device an address and switches it on."""
+    var place: usize = 0
+    while place < DEVICES and devices[place].address != 0:
+        place += 1
+    if place == DEVICES:
+        return false
     joined = join(new)
     if joined is None:
         return false
-    var device = joined
+    devices[place] = joined
+    if switch_on(place, depth, found):
+        return true
+    forget(joined)
+    return false
+
+def switch_on(place: usize, depth: u32, found: (bus.Device) -> None) -> bool:
+    var device = devices[place]
     if not ask(device, 0x80, bus.GET_DESCRIPTOR, 0x0100, 0, 18):
         return false
     kind = bus.answer[4]
     device.maker = bus.u16_at(8)
     device.product = bus.u16_at(10)
+    devices[place] = device
     # First only the start, which says how long the rest is.
     if not ask(device, 0x80, bus.GET_DESCRIPTOR, 0x0200, 0, 9):
         return false
@@ -104,6 +171,16 @@ def set_up(new: bus.Device, depth: u32, found: (bus.Device) -> None) -> bool:
         look_behind_hub(device, depth, found)
     return true
 
+def endpoint_for_news() -> u32:
+    """The first endpoint that a hub reports changes at, from its description in
+    `bus.answer`, or 0."""
+    var place: usize = 0
+    while place + 7 <= bus.LONGEST and bus.answer[place] >= 2:
+        if bus.answer[place + 1] == 5 and bus.answer[place + 2] & 0x80 != 0:
+            return u32(bus.answer[place + 2] & 0xF)
+        place += usize(bus.answer[place])
+    return 0
+
 def behind(hub: bus.Device, depth: u32, plug: u16, state: u16) -> bus.Device:
     """The new device in this plug of a hub."""
     var speed = bus.FULL_SPEED
@@ -122,6 +199,7 @@ def behind(hub: bus.Device, depth: u32, plug: u16, state: u16) -> bus.Device:
     return device
 
 def look_behind_hub(hub: bus.Device, depth: u32, found: (bus.Device) -> None) -> None:
+    endpoint = endpoint_for_news()
     if not ask(hub, 0xA0, bus.GET_DESCRIPTOR, 0x2900, 0, 8):
         return
     plugs, delay = u16(bus.answer[2]), u64(bus.answer[5])
@@ -131,17 +209,46 @@ def look_behind_hub(hub: bus.Device, depth: u32, found: (bus.Device) -> None) ->
     for plug in range(u16(1), plugs + 1):
         # Power for the plug.
         ask(hub, 0x23, bus.SET_FEATURE, 8, plug, 0)
-    bus.wait(delay // 5 + 11)
+    bus.wait(delay // 5 + UNTIL_STEADY + 1)
     for plug in range(u16(1), plugs + 1):
+        forget_changes(hub, plug)
+        look_at_hub_plug(hub, depth, plug, found)
+    listen_to_hub(hub, depth, plugs, endpoint)
+
+def listen_to_hub(hub: bus.Device, depth: u32, plugs: u16, endpoint: u32) -> None:
+    if endpoint == 0:
+        return
+    for index in range(HUBS):
+        if hubs[index].device.address == 0:
+            # One bit for each plug, and one for the hub.
+            listener = listen(hub, endpoint, u32(plugs) // 8 + 1)
+            if listener is not None:
+                hubs[index] = Hub(hub, depth, plugs, listener, 0)
+            return
+
+def forget_changes(hub: bus.Device, plug: u16) -> bool:
+    """Whether something was plugged in or pulled out. The hub repeats a change until
+    it is told to forget it."""
+    if not ask(hub, 0xA3, bus.GET_STATUS, 0, plug, 4):
+        return false
+    changes = bus.u16_at(2)
+    for bit in range(u16(5)):
+        if changes >> bit & 1 != 0:
+            ask(hub, 0x23, bus.CLEAR_FEATURE, 16 + bit, plug, 0)
+    return changes & 1 != 0
+
+def look_at_hub_plug(hub: bus.Device, depth: u32, plug: u16, found: (bus.Device) -> None) -> None:
+    # Some devices need a second reset before they answer.
+    for attempt in range(3):
         if not ask(hub, 0xA3, bus.GET_STATUS, 0, plug, 4) or bus.u16_at(0) & 1 == 0:
-            continue
+            return
         # The hub ends the reset by itself.
         ask(hub, 0x23, bus.SET_FEATURE, 4, plug, 0)
         bus.wait(6)
         ask(hub, 0x23, bus.CLEAR_FEATURE, 20, plug, 0)
-        ask(hub, 0x23, bus.CLEAR_FEATURE, 16, plug, 0)
         if ask(hub, 0xA3, bus.GET_STATUS, 0, plug, 4) and bus.u16_at(0) & 2 != 0:
-            set_up(behind(hub, depth, plug, bus.u16_at(0)), depth + 1, found)
+            if set_up(behind(hub, depth, plug, bus.u16_at(0)), depth + 1, found):
+                return
 
 def look_at_plug(kind: u32, index: usize, plug: u32) -> u32:
     if kind == bus.MODERN:
@@ -150,15 +257,32 @@ def look_at_plug(kind: u32, index: usize, plug: u32) -> u32:
         return ehci.look_at_plug(index, plug)
     return uhci.look_at_plug(index, u16(plug - 1))
 
-def look_at_plugs(kind: u32, index: usize, plugs: u32, found: (bus.Device) -> None) -> None:
-    for plug in range(u32(1), plugs + 1):
-        # Some devices need a second reset before they answer.
-        for attempt in range(3):
-            speed = look_at_plug(kind, index, plug)
-            if speed == 0:
-                break
-            if set_up(bus.Device(kind, index, 0, speed, 8, 0, 0, plug, 0, 0, 0), 0, found):
-                break
+def has_changed(kind: u32, index: usize, plug: u32) -> bool:
+    if kind == bus.MODERN:
+        return xhci.has_changed(index, plug)
+    if kind == bus.FAST:
+        return ehci.has_changed(index, plug)
+    return uhci.has_changed(index, u16(plug - 1))
+
+def in_plug(kind: u32, index: usize, plug: u32, speed: u32) -> bus.Device:
+    return bus.Device(kind, index, 0, speed, 8, 0, 0, plug, 0, 0, 0)
+
+def set_up_plug(kind: u32, index: usize, plug: u32, found: (bus.Device) -> None) -> None:
+    # Some devices need a second reset before they answer.
+    for attempt in range(3):
+        speed = look_at_plug(kind, index, plug)
+        if speed == 0 or set_up(in_plug(kind, index, plug, speed), 0, found):
+            return
+
+def controllers_of(kind: u32) -> usize:
+    if kind == bus.MODERN:
+        return xhci.controller_count
+    return ehci.controller_count if kind == bus.FAST else uhci.controller_count
+
+def plugs_of(kind: u32, index: usize) -> u32:
+    if kind == bus.MODERN:
+        return xhci.plugs_of(index)
+    return ehci.plugs_of(index) if kind == bus.FAST else u32(uhci.PLUGS)
 
 def start(found: (bus.Device) -> None) -> None:
     """Starts all controllers, and calls the function for each device. Its
@@ -168,15 +292,58 @@ def start(found: (bus.Device) -> None) -> None:
     if uhci.controller_count > 0:
         ehci.can_share = true
     bus.visit_pci(ehci.start_controller)
-    if uhci.controller_count + ehci.controller_count + xhci.controller_count == 0:
-        # Then the BIOS may be the only one who can use the keyboard.
+    # Without a controller, the BIOS may be the only one who can use the keyboard.
+    if uhci.controller_count + ehci.controller_count + xhci.controller_count > 0:
+        # What is plugged in has a moment to wake up.
+        bus.wait(20)
+        for kind in range(bus.OLD, bus.MODERN + 1):
+            for index in range(controllers_of(kind)):
+                for plug in range(u32(1), plugs_of(kind, index) + 1):
+                    has_changed(kind, index, plug)
+                    set_up_plug(kind, index, plug, found)
+    bus.is_busy = false
+
+def hear_hubs() -> None:
+    """Keeps what the hubs report until `watch` has time. For interrupts."""
+    for index in range(HUBS):
+        if hubs[index].device.address != 0:
+            changes = news(hubs[index].listener)
+            if changes is not None:
+                hubs[index].changes |= u32(changes[0]) | u32(changes[1]) << 8
+
+def watch(found: (bus.Device) -> None, lost: (bus.Device) -> None) -> None:
+    """Looks a few times per second for what was plugged in or pulled out. This may
+    wait, so it is not for interrupts."""
+    if bus.is_busy or bus.ticks() < next_look:
         return
-    # What is plugged in has a moment to wake up.
-    bus.wait(20)
-    for index in range(uhci.controller_count):
-        look_at_plugs(bus.OLD, index, u32(uhci.PLUGS), found)
-    for index in range(ehci.controller_count):
-        look_at_plugs(bus.FAST, index, ehci.plugs_of(index), found)
-    for index in range(xhci.controller_count):
-        look_at_plugs(bus.MODERN, index, xhci.plugs_of(index), found)
-    xhci.is_starting = false
+    for kind in range(bus.OLD, bus.MODERN + 1):
+        for index in range(controllers_of(kind)):
+            for plug in range(u32(1), plugs_of(kind, index) + 1):
+                if has_changed(kind, index, plug):
+                    bus.is_busy = true
+                    forget_plug(in_plug(kind, index, plug, 0), 0, lost)
+                    # A plug has contact several times while it goes in.
+                    bus.wait(UNTIL_STEADY)
+                    has_changed(kind, index, plug)
+                    set_up_plug(kind, index, plug, found)
+                    bus.is_busy = false
+    for index in range(HUBS):
+        if hubs[index].device.address != 0 and hubs[index].changes != 0:
+            bus.is_busy = true
+            look_at_hub(index, found, lost)
+            bus.is_busy = false
+    next_look = bus.ticks() + BETWEEN_LOOKS
+
+def look_at_hub(index: usize, found: (bus.Device) -> None, lost: (bus.Device) -> None) -> None:
+    hub = hubs[index]
+    hubs[index].changes = 0
+    if hub.changes & 1 != 0:
+        # About its power, which nobody here can change.
+        ask(hub.device, 0x20, bus.CLEAR_FEATURE, 0, 0, 0)
+        ask(hub.device, 0x20, bus.CLEAR_FEATURE, 1, 0, 0)
+    for plug in range(u16(1), min(hub.plugs, 15) + 1):
+        if hub.changes >> plug & 1 != 0 and forget_changes(hub.device, plug):
+            forget_plug(behind(hub.device, hub.depth, plug, 0), hub.depth + 1, lost)
+            bus.wait(UNTIL_STEADY)
+            forget_changes(hub.device, plug)
+            look_at_hub_plug(hub.device, hub.depth, plug, found)

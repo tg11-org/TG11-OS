@@ -972,6 +972,7 @@ void usb_hid_poll(void)
 
 /* ── Public Getters ──────────────────────────────────────────────── */
 
+void usb_watch(void)           { } /* only in the driver in Temvryn */
 int usb_mouse_valid(void)      { return usb_hid_valid; }
 int usb_mouse_is_absolute(void){ return usb_hid_absolute; }
 int usb_mouse_abs_x(void)      { return usb_hid_abs_x; }

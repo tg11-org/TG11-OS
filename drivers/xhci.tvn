@@ -14,7 +14,7 @@ import usb_bus as bus
 
 const CONTROLLERS: usize = 4
 const DEVICES: usize = 32
-const LISTENERS: usize = 8
+const LISTENERS: usize = 16
 const XHCI: u32 = 0x0C0330
 const EHCI: u32 = 0x0C0320
 
@@ -109,6 +109,7 @@ struct Controller:
 
 struct Place:
     controller: usize
+    # 0 for a free one, which keeps its page.
     device: u32
     # What the controller knows about the device, and the ring for requests.
     context: usize
@@ -116,6 +117,7 @@ struct Place:
 
 struct Listener:
     controller: usize
+    # 0 for a free one, which keeps its page.
     device: u32
     endpoint: u32
     plug: u32
@@ -131,15 +133,10 @@ struct Listener:
 var controllers: array[Controller, CONTROLLERS] = [Controller(0, 0, 0, 0, 0, 0, 0, Ring(0, 0, 0), Ring(0, 0, 0), 0, 0, 0, 0)] * CONTROLLERS
 var controller_count: usize = 0
 var places: array[Place, DEVICES] = [Place(0, 0, 0, Ring(0, 0, 0))] * DEVICES
-var place_count: usize = 0
 var listeners: array[Listener, LISTENERS] = [Listener(0, 0, 0, 0, Ring(0, 0, 0), 0, 0, 0, 0, false, 0)] * LISTENERS
-var listener_count: usize = 0
 
 # Whether plugs of a USB 2 controller are now ours.
 var has_taken_plugs = false
-
-# Until all devices are found, the timer keeps away from the rings.
-var is_starting = true
 
 # The request that `ask` is waiting for.
 var asked_controller: usize = 0
@@ -218,7 +215,7 @@ def take_event(index: usize, event: Entry) -> None:
             else:
                 request_result = result
         return
-    for number in range(listener_count):
+    for number in range(LISTENERS):
         if listeners[number].controller == index and listeners[number].device == device and listeners[number].endpoint == endpoint:
             listeners[number].result = result
 
@@ -243,7 +240,7 @@ def look_at_events(index: usize) -> None:
         write_address(controllers[index].runtime + EVENT_PLACE, ring.start + usize(ring.place) * 16 | 8)
 
 def place_of(device: bus.Device) -> usize:
-    for number in range(place_count):
+    for number in range(DEVICES):
         if places[number].controller == device.controller and places[number].device == device.address:
             return number
     assert false
@@ -300,16 +297,19 @@ def describe_endpoint(address: usize, kind: u32, packet: u32, interval: u32, rin
 def join(device: bus.Device) -> bus.Device | None:
     """Gives the new device an address. The controller chooses it."""
     index = device.controller
-    if place_count == DEVICES or not order(index, 0, ENABLE_SLOT):
+    var number: usize = 0
+    while number < DEVICES and places[number].device != 0:
+        number += 1
+    if number == DEVICES or not order(index, 0, ENABLE_SLOT):
         return None
     var joined = device
     joined.address = controllers[index].order_device
     # A page for each device: what the controller knows, and the ring.
-    page = bus.new_pages(1)
+    page = places[number].context if places[number].context != 0 else bus.new_pages(1)
     if page == 0:
+        order(index, 0, DISABLE_SLOT | joined.address << 24)
         return None
-    number = place_count
-    place_count += 1
+    unsafe { ptr[u8](page).fill(0, bus.PAGE) }
     places[number] = Place(index, joined.address, page, Ring(page + 2048, 0, 1))
     write_address(controllers[index].device_list + usize(joined.address) * 8, page)
     about = start_description(number, 3)
@@ -333,11 +333,21 @@ def join(device: bus.Device) -> bus.Device | None:
             describe_endpoint(endpoint, 4, packet, 0, places[number].requests)
             works = order(index, u32(controllers[index].input), CHANGE_CONTEXT | joined.address << 24)
     if not works:
-        # Its number can then belong to another device.
-        order(index, 0, DISABLE_SLOT | joined.address << 24)
-        places[number].device = 0
+        forget(joined)
         return None
     return joined
+
+def forget(device: bus.Device) -> None:
+    """Tells the controller that the device is gone. Its number and its memory can
+    then belong to another one."""
+    if not order(device.controller, 0, DISABLE_SLOT | device.address << 24):
+        return  # The controller may still use the memory.
+    number = place_of(device)
+    write_address(controllers[device.controller].device_list + usize(device.address) * 8, 0)
+    places[number].device = 0
+    for listener in range(LISTENERS):
+        if listeners[listener].controller == device.controller and listeners[listener].device == device.address:
+            listeners[listener].device = 0
 
 def be_hub(hub: bus.Device, plugs: u32, pause: u32) -> bool:
     """Tells the controller that this device is a hub, so that it can reach slow
@@ -350,12 +360,17 @@ def be_hub(hub: bus.Device, plugs: u32, pause: u32) -> bool:
 
 def listen(device: bus.Device, endpoint: u32, size: u32) -> usize | None:
     """Asks the device again and again whether it has news of up to 64 bytes."""
-    if listener_count == LISTENERS or size > bus.LARGEST_NEWS or endpoint == 0:
+    var number: usize = 0
+    while number < LISTENERS and listeners[number].device != 0:
+        number += 1
+    if number == LISTENERS or size > bus.LARGEST_NEWS or endpoint == 0:
         return None
     index = device.controller
-    page = bus.new_pages(1)
+    page = listeners[number].ring.start if listeners[number].ring.start != 0 else bus.new_pages(1)
     if page == 0:
         return None
+    unsafe { ptr[u8](page).fill(0, bus.PAGE) }
+    listeners[number].ring.start = page
     ring = Ring(page, 0, 1)
     target = endpoint * 2 + 1
     about = start_description(place_of(device), 1 | u32(1) << target)
@@ -366,9 +381,7 @@ def listen(device: bus.Device, endpoint: u32, size: u32) -> usize | None:
     describe_endpoint(about + controllers[index].context_size * usize(target), 7, size, 6, ring)
     if not order(index, u32(controllers[index].input), CONFIGURE_ENDPOINT | device.address << 24):
         return None
-    number = listener_count
     listeners[number] = Listener(index, device.address, target, device.plug, ring, page + 2048, size, 0, 0, false, 0)
-    listener_count += 1
     listen_again(number)
     return number
 
@@ -398,8 +411,6 @@ def repair(number: usize) -> None:
 def news(number: usize) -> array[u8, 8] | None:
     """The first 8 bytes of what the device has said since the last call. This does
     not wait, so that interrupts can use it."""
-    if is_starting:
-        return None
     look_at_events(listeners[number].controller)
     if listeners[number].is_in_repair:
         if is_carried_out(listeners[number].controller, listeners[number].repaired_at):
@@ -427,6 +438,15 @@ def plugs_of(index: usize) -> u32:
 def plug_register(index: usize, plug: u32) -> usize:
     """Plugs count from 1."""
     return controllers[index].registers + FIRST_PLUG + usize(plug - 1) * 16
+
+def has_changed(index: usize, plug: u32) -> bool:
+    """Whether something was plugged in or pulled out since the last call."""
+    register = plug_register(index, plug)
+    state = bus.read(register)
+    if state & HAS_CHANGED == 0:
+        return false
+    bus.write(register, state & KEEP | HAS_CHANGED)
+    return true
 
 def look_at_plug(index: usize, plug: u32) -> u32:
     """The speed of the device in this plug, which then waits for an address, or 0

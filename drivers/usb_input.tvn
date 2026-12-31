@@ -4,12 +4,14 @@ which has only a mouse or the tablet.
 Keys become the numbers that an old PS/2 keyboard sends, so the rest of the
 system sees no difference."""
 import core.memory as memory
+import hid
 import log
 import usb
 import usb_bus as bus
 
-const KEYBOARDS: usize = 4
+const KEYBOARDS: usize = 8
 const POINTERS: usize = 4
+const DESCRIPTION: usize = 256  # As bus.LONGEST
 const SET_IDLE: u8 = 10
 const SET_PROTOCOL: u8 = 11
 const QEMU: u16 = 0x0627
@@ -36,22 +38,38 @@ const KEYS: array[u8, 102] = [
 # Control, Shift, Alt and the Windows key, left and then right.
 const SPECIAL_KEYS: array[u8, 8] = [0x1D, 0x2A, 0x38, 0xDB, 0x9D, 0x36, 0xB8, 0xDC]
 
+# A device is known by its controller and its number there. The number 0 stands
+# for a free place.
+struct Owner:
+    kind: u32
+    controller: usize
+    address: u32
+
 struct Keyboard:
+    owner: Owner
     listener: usize
+    # It was pulled out, and its keys still have to go up.
+    is_lost: bool
     down: array[u8, 8]
     # The key that repeats while it is down, and when it does.
     held: u8
     next: u64
 
 struct Pointer:
+    owner: Owner
     listener: usize
     is_tablet: bool
+    layout: hid.Layout
     buttons: i32
 
-var keyboards: array[Keyboard, KEYBOARDS] = [Keyboard(0, [0] * 8, 0, 0)] * KEYBOARDS
-var keyboard_count: usize = 0
-var pointers: array[Pointer, POINTERS] = [Pointer(0, false, 0)] * POINTERS
-var pointer_count: usize = 0
+# How mice report in the simple mode for the BIOS.
+var simple = hid.Layout(0, hid.Field(0, 3), hid.Field(8, 8), hid.Field(16, 8))
+
+# What the device says about itself, while others are asked more.
+var description: array[u8, DESCRIPTION] = [0] * DESCRIPTION
+
+var keyboards: array[Keyboard, KEYBOARDS] = [Keyboard(Owner(0, 0, 0), 0, false, [0] * 8, 0, 0)] * KEYBOARDS
+var pointers: array[Pointer, POINTERS] = [Pointer(Owner(0, 0, 0), 0, false, hid.Layout(0, hid.Field(0, 0), hid.Field(0, 0), hid.Field(0, 0)), 0)] * POINTERS
 
 # Where the tablet is, how far the mice have moved, and how much of that the
 # desktop has taken.
@@ -113,6 +131,11 @@ def take_keys(index: usize, keys: array[u8, 8]) -> None:
     keyboards[index].down = keys
 
 def look_at_keyboard(index: usize) -> None:
+    if keyboards[index].is_lost:
+        take_keys(index, [0] * 8)
+        keyboards[index].is_lost = false
+        keyboards[index].owner.address = 0
+        return
     keys = usb.news(keyboards[index].listener)
     if keys is not None:
         take_keys(index, keys)
@@ -123,29 +146,51 @@ def look_at_keyboard(index: usize) -> None:
         send(code_of(held), 0)
         keyboards[index].next = bus.ticks() + REPEAT
 
-def signed(byte: u8) -> i32:
-    return i32(byte) - (256 if byte >= 128 else 0)
-
 def look_at_pointer(index: usize) -> None:
     news = usb.news(pointers[index].listener)
     if news is None:
         return
-    is_tablet = pointers[index].is_tablet
-    pointers[index].buttons = i32(news[0] & 7)
-    if is_tablet:
+    if pointers[index].is_tablet:
+        is_tablet = true
+        pointers[index].buttons = i32(news[0] & 7)
         tablet_x = i32(news[1]) | i32(news[2]) << 8
         tablet_y = i32(news[3]) | i32(news[4]) << 8
     else:
-        moved_x = moved_x.wrapping_add(signed(news[1]))
-        moved_y = moved_y.wrapping_add(signed(news[2]))
+        layout = pointers[index].layout
+        if layout.report != 0 and news[0] != layout.report:
+            return  # About something else, such as the battery.
+        is_tablet = false
+        pointers[index].buttons = i32(hid.bits(news, layout.buttons))
+        moved_x = moved_x.wrapping_add(hid.signed_bits(news, layout.x))
+        moved_y = moved_y.wrapping_add(hid.signed_bits(news, layout.y))
 
 @export
 def usb_tick() -> None:
     """Looks for news. The timer calls this a hundred times per second."""
-    for index in range(keyboard_count):
-        look_at_keyboard(index)
-    for index in range(pointer_count):
-        look_at_pointer(index)
+    if bus.is_busy:
+        return
+    for index in range(KEYBOARDS):
+        if keyboards[index].owner.address != 0:
+            look_at_keyboard(index)
+    for index in range(POINTERS):
+        if pointers[index].owner.address != 0:
+            look_at_pointer(index)
+    usb.hear_hubs()
+
+def owner_of(device: bus.Device) -> Owner:
+    return Owner(device.kind, device.controller, device.address)
+
+def is_from(owner: Owner, device: bus.Device) -> bool:
+    return owner.address == device.address and owner.kind == device.kind and owner.controller == device.controller
+
+def on_loss(device: bus.Device) -> None:
+    for index in range(KEYBOARDS):
+        if is_from(keyboards[index].owner, device):
+            keyboards[index].is_lost = true
+            keyboards[index].owner.kind = 0  # Another device may get the same number.
+    for index in range(POINTERS):
+        if is_from(pointers[index].owner, device):
+            pointers[index].owner.address = 0
 
 def on_device(device: bus.Device) -> None:
     """Uses all parts of the device that are a keyboard or a mouse."""
@@ -153,24 +198,27 @@ def on_device(device: bus.Device) -> None:
     var part: u16 = 0
     var is_input = false
     var kind: u8 = 0
-    while place + 9 <= bus.LONGEST and bus.answer[place] >= 2:
-        what = bus.answer[place + 1]
+    var length: usize = 0
+    description = bus.answer
+    while place + 9 <= bus.LONGEST and description[place] >= 2:
+        what = description[place + 1]
         if what == 4:
-            part = u16(bus.answer[place + 2])
-            is_input = bus.answer[place + 5] == 3
-            is_simple = bus.answer[place + 6] == 1
-            kind = bus.answer[place + 7] if is_simple else 0
-        elif what == 5 and is_input and bus.answer[place + 2] & 0x80 != 0:
-            endpoint = u32(bus.answer[place + 2] & 0xF)
-            size = u32(bus.answer[place + 4])
+            part = u16(description[place + 2])
+            is_input = description[place + 5] == 3
+            is_simple = description[place + 6] == 1
+            kind = description[place + 7] if is_simple else 0
+            length = 0
+        elif what == 0x21 and is_input:
+            length = usize(description[place + 7]) | usize(description[place + 8]) << 8
+        elif what == 5 and is_input and description[place + 2] & 0x80 != 0:
+            endpoint = u32(description[place + 2] & 0xF)
+            size = u32(description[place + 4])
             is_input = false
             if kind == 1 and size >= 8:
                 add_keyboard(device, part, endpoint, size)
-            elif kind == 2:
-                add_pointer(device, part, endpoint, size, false)
-            elif device.maker == QEMU and size >= 6:
-                add_pointer(device, part, endpoint, size, true)
-        place += usize(bus.answer[place])
+            elif kind != 1:
+                look_for_mouse(device, part, endpoint, size, kind == 2, length)
+        place += usize(description[place])
 
 def be_simple(device: bus.Device, part: u16) -> bool:
     """Asks for the short reports that a BIOS understands, only when something
@@ -180,22 +228,46 @@ def be_simple(device: bus.Device, part: u16) -> bool:
     usb.ask(device, 0x21, SET_IDLE, 0, part, 0)
     return true
 
+def look_for_mouse(device: bus.Device, part: u16, endpoint: u32, size: u32, knows_simple: bool, length: usize) -> None:
+    known = min(length, bus.LONGEST)
+    if known > 0 and usb.ask(device, 0x81, bus.GET_DESCRIPTOR, 0x2200, part, known):
+        layout = hid.mouse_layout(known)
+        if layout is not None:
+            if knows_simple:
+                # A BIOS may have left it in the simple mode.
+                usb.ask(device, 0x21, SET_PROTOCOL, 1, part, 0)
+            usb.ask(device, 0x21, SET_IDLE, 0, part, 0)
+            add_pointer(device, part, endpoint, size, false, layout)
+            log.line("  its movement starts at bit ", u16(layout.x.start))
+            return
+        if knows_simple:
+            log.line("  cannot understand its description, bytes ", u16(length))
+    if knows_simple:
+        if be_simple(device, part):
+            add_pointer(device, part, endpoint, size, false, simple)
+    elif device.maker == QEMU and size >= 6:
+        add_pointer(device, part, endpoint, size, true, simple)
+
 def add_keyboard(device: bus.Device, part: u16, endpoint: u32, size: u32) -> None:
-    if keyboard_count == KEYBOARDS or not be_simple(device, part):
+    var index: usize = 0
+    while index < KEYBOARDS and keyboards[index].owner.address != 0:
+        index += 1
+    if index == KEYBOARDS or not be_simple(device, part):
         return
     listener = usb.listen(device, endpoint, size)
     if listener is not None:
-        keyboards[keyboard_count] = Keyboard(listener, [0] * 8, 0, 0)
-        keyboard_count += 1
+        keyboards[index] = Keyboard(owner_of(device), listener, false, [0] * 8, 0, 0)
         log.line("  a keyboard, part ", part)
 
-def add_pointer(device: bus.Device, part: u16, endpoint: u32, size: u32, has_place: bool) -> None:
-    if pointer_count == POINTERS or (not has_place and not be_simple(device, part)):
+def add_pointer(device: bus.Device, part: u16, endpoint: u32, size: u32, has_place: bool, layout: hid.Layout) -> None:
+    var index: usize = 0
+    while index < POINTERS and pointers[index].owner.address != 0:
+        index += 1
+    if index == POINTERS:
         return
     listener = usb.listen(device, endpoint, size)
     if listener is not None:
-        pointers[pointer_count] = Pointer(listener, has_place, 0)
-        pointer_count += 1
+        pointers[index] = Pointer(owner_of(device), listener, has_place, layout, 0)
         log.line("  a tablet, part " if has_place else "  a mouse, part ", part)
 
 @export
@@ -203,13 +275,22 @@ def usb_init() -> None:
     usb.start(on_device)
 
 @export
+def usb_watch() -> None:
+    usb.watch(on_device, on_loss)
+
+@export
 def usb_hid_poll() -> None:
-    pass  # The timer does this.
+    """The desktop calls this. The idle loop does not run beside it, so this looks
+    for new devices, or lets the idle loop finish with one."""
+    if bus.is_busy:
+        unsafe { bus.task_yield() }
+    else:
+        usb.watch(on_device, on_loss)
 
 @export
 def usb_mouse_valid() -> i32:
-    for index in range(pointer_count):
-        if not usb.is_gone(pointers[index].listener):
+    for index in range(POINTERS):
+        if pointers[index].owner.address != 0 and not usb.is_gone(pointers[index].listener):
             return 1
     return 0
 
@@ -245,7 +326,7 @@ def usb_mouse_rel_dy() -> i32:
 def usb_mouse_buttons() -> i32:
     """The buttons that are down on any of the mice."""
     var buttons: i32 = 0
-    for index in range(pointer_count):
-        if not usb.is_gone(pointers[index].listener):
+    for index in range(POINTERS):
+        if pointers[index].owner.address != 0 and not usb.is_gone(pointers[index].listener):
             buttons |= pointers[index].buttons
     return buttons
