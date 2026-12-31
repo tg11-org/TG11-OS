@@ -1,0 +1,342 @@
+"""USB 2 controllers (EHCI). Nearly all PCs from about 2003 to 2015 have one or two.
+
+There are two kinds. The older ones share their plugs with controllers for USB 1,
+which are better for keyboards and mice, so they get all plugs. From about 2009
+on there is nobody to share with. These have a hub inside, which translates for
+slow devices, and this driver uses them itself.
+
+The controller works off queues in memory. One queue is for requests. The others
+are for devices that are asked regularly: each has its own millisecond of eight,
+so they never disturb each other.
+
+Section numbers are those of the EHCI specification 1.0."""
+import core.memory as memory
+import log
+import usb_bus as bus
+
+const CONTROLLERS: usize = 4
+const LISTENERS: usize = 8
+const EHCI: u32 = 0x0C0320
+
+# The registers (2.3), counted from the operational ones.
+const COMMAND: usize = 0x00
+const STATUS: usize = 0x04
+const INTERRUPTS: usize = 0x08
+const UPPER_HALF: usize = 0x10
+const FRAMES: usize = 0x14
+const REQUESTS: usize = 0x18
+const OWNER: usize = 0x40
+const FIRST_PLUG: usize = 0x44
+
+const RUN: u32 = 1
+const RESET: u32 = 2
+const USE_FRAMES: u32 = 1 << 4
+const USE_REQUESTS: u32 = 1 << 5
+const IS_HALTED: u32 = 1 << 12
+const USES_REQUESTS: u32 = 1 << 15
+
+# The state of a plug (2.3.9). Writing a 1 to a change forgets it.
+const IS_CONNECTED: u32 = 1
+const HAS_CHANGED: u32 = 1 << 1
+const IS_ENABLED: u32 = 1 << 2
+const ALL_CHANGES: u32 = 0x2A
+const RESET_PLUG: u32 = 1 << 8
+const LINES: u32 = 3 << 10
+const LINES_OF_SLOW: u32 = 1 << 10
+const HAS_POWER: u32 = 1 << 12
+
+# The end of a list, and a queue as the next thing in it.
+const END: u32 = 1
+const IS_QUEUE: u32 = 2
+
+# The state of a transfer (3.5.3).
+const ACTIVE: u32 = 1 << 7
+const HALTED: u32 = 1 << 6
+const OUT: u32 = 0
+const IN: u32 = 1 << 8
+const SETUP: u32 = 2 << 8
+const THREE_TRIES: u32 = 3 << 10
+const IS_ODD: u32 = 1 << 31
+
+# What a queue is for (3.6.2).
+const ODD_BY_TRANSFER: u32 = 1 << 14
+const IS_FIRST: u32 = 1 << 15
+const IS_SLOW_CONTROL: u32 = 1 << 27
+const ONCE: u32 = 1 << 30
+
+# The parts of a page for one queue. Nothing here may cross a page.
+const TRANSFERS: usize = 128
+const REQUEST: usize = 512
+const DATA: usize = 1024
+
+# With the upper halves of addresses, which are always 0 here.
+@align(32)
+struct Transfer:
+    next: u32
+    if_short: u32
+    state: u32
+    pages: array[u32, 5]
+    upper: array[u32, 5]
+
+@align(32)
+struct Queue:
+    next: u32
+    device: u32
+    timing: u32
+    current: u32
+    # What the controller is doing, in the same form as a transfer.
+    next_transfer: u32
+    if_short: u32
+    state: u32
+    pages: array[u32, 5]
+    upper: array[u32, 5]
+
+struct Controller:
+    registers: usize
+    plugs: u32
+    frames: usize
+    # A page with the queue for requests.
+    page: usize
+    addresses: u32
+
+struct Listener:
+    controller: usize
+    plug: u32
+    page: usize
+    size: u32
+    errors: u32
+
+var controllers: array[Controller, CONTROLLERS] = [Controller(0, 0, 0, 0, 0)] * CONTROLLERS
+var controller_count: usize = 0
+var listeners: array[Listener, LISTENERS] = [Listener(0, 0, 0, 0, 0)] * LISTENERS
+var listener_count: usize = 0
+
+# Whether there are USB 1 controllers with a driver.
+var can_share = false
+
+def queue_in(page: usize) -> ptr[Queue]:
+    return ptr[Queue](page)
+
+def transfer_in(page: usize, number: usize) -> ptr[Transfer]:
+    """A page has room for a few transfers, 64 bytes for each."""
+    return ptr[Transfer](page + TRANSFERS + number * 64)
+
+def use_requests(index: usize, wanted: bool) -> bool:
+    """Starts or stops the queue for requests. Only a stopped one may be changed."""
+    registers = controllers[index].registers
+    command = bus.read(registers + COMMAND)
+    bus.write(registers + COMMAND, command | USE_REQUESTS if wanted else command & ~USE_REQUESTS)
+    return bus.becomes(registers + STATUS, USES_REQUESTS, USES_REQUESTS if wanted else 0, 10)
+
+def about(device: bus.Device, endpoint: u32, packet: u32) -> u32:
+    """What a queue has to know about its device."""
+    # Its speed: 0 for full, 1 for low, 2 for high.
+    speed: u32 = 2 if device.speed == bus.HIGH_SPEED else (1 if device.speed == bus.LOW_SPEED else 0)
+    return packet << 16 | speed << 12 | endpoint << 8 | device.address
+
+def translation(device: bus.Device) -> u32:
+    """The hub that translates for a slow device, and its plug."""
+    if device.speed == bus.HIGH_SPEED:
+        return ONCE
+    return ONCE | device.translator_plug << 23 | device.translator << 16
+
+def write_transfer(page: usize, number: usize, is_last: bool, state: u32, data: usize) -> None:
+    transfer = transfer_in(page, number)
+    next = END if is_last else u32(transfer_in(page, number + 1).address)
+    unsafe:
+        transfer.value = Transfer(next, END, state | ACTIVE | THREE_TRIES, [u32(data), 0, 0, 0, 0], [0] * 5)
+
+def ask(device: bus.Device, kind: u8, request: u8, value: u16, index: u16, size: usize) -> bool:
+    """Sends a request to the device. If it is one for data, exactly `size` bytes
+    are in `bus.answer` afterwards."""
+    assert size <= bus.LONGEST
+    page = controllers[device.controller].page
+    data = page + DATA
+    if not use_requests(device.controller, false):
+        return false
+    bus.write(page + REQUEST, u32(value) << 16 | u32(request) << 8 | u32(kind))
+    bus.write(page + REQUEST + 4, u32(size) << 16 | u32(index))
+    write_transfer(page, 0, false, SETUP | 8 << 16, page + REQUEST)
+    var last: usize = 1
+    if size > 0:
+        write_transfer(page, 1, false, IN | IS_ODD | u32(size) << 16, data)
+        last = 2
+    # The empty packet at the end goes the other way.
+    write_transfer(page, last, true, IS_ODD | (OUT if size > 0 else IN), 0)
+    kind_of_queue = ODD_BY_TRANSFER | IS_FIRST | (0 if device.speed == bus.HIGH_SPEED else IS_SLOW_CONTROL)
+    first = u32(transfer_in(page, 0).address)
+    unsafe:
+        # The only queue in its circle.
+        queue_in(page).value = Queue(
+            u32(page) | IS_QUEUE, about(device, 0, device.packet) | kind_of_queue, translation(device), 0,
+            first, END, 0, [0] * 5, [0] * 5
+        )
+    works = use_requests(device.controller, true) and wait_for(page, last)
+    use_requests(device.controller, false)
+    if not works:
+        return false
+    unsafe:
+        if size > 0 and transfer_in(page, 1).value.state >> 16 & 0x7FFF != 0:
+            return false  # The answer was shorter.
+        memory.pointer_to(bus.answer[0]).copy_from(ptr[u8](data), size)
+    return true
+
+def wait_for(page: usize, last: usize) -> bool:
+    """Whether all transfers up to this one have worked, within a second."""
+    end = bus.ticks() + 100
+    while bus.ticks() < end:
+        for number in range(last + 1):
+            unsafe { state = transfer_in(page, number).value.state }
+            if state & HALTED != 0:
+                return false
+            if state & ACTIVE != 0:
+                break
+            if number == last:
+                return true
+    return false
+
+def listen(device: bus.Device, endpoint: u32, size: u32) -> usize | None:
+    """Asks the device again and again whether it has news of up to 64 bytes."""
+    if listener_count == LISTENERS or size > bus.LARGEST_NEWS:
+        return None
+    page = bus.new_pages(1)
+    if page == 0:
+        return None
+    number = listener_count
+    # In the first eighth of the millisecond. The hub needs time to ask a slow
+    # device, and has the answer in one of the third to fifth.
+    timing: u32 = 0x01 if device.speed == bus.HIGH_SPEED else 0x1C01
+    unsafe:
+        queue_in(page).value = Queue(
+            END, about(device, endpoint, size), translation(device) | timing, 0, END, END, 0, [0] * 5, [0] * 5
+        )
+    listeners[number] = Listener(device.controller, device.plug, page, size, 0)
+    listener_count += 1
+    listen_again(number)
+    frames = controllers[device.controller].frames
+    for frame in range(number, 1024, 8):
+        bus.write(frames + frame * 4, u32(page) | IS_QUEUE)
+    return number
+
+def listen_again(number: usize) -> None:
+    page = listeners[number].page
+    queue = queue_in(page)
+    write_transfer(page, 0, true, IN | listeners[number].size << 16, page + DATA)
+    unsafe:
+        ptr[u8](page + DATA).fill(0, 8)
+        # Packets are odd and even in turn, and the queue remembers that.
+        queue.value.state = queue.value.state & IS_ODD
+        queue.value.next_transfer = u32(transfer_in(page, 0).address)
+
+def is_gone(number: usize) -> bool:
+    """Whether the device no longer answers, or its plug of the controller was
+    pulled."""
+    state = bus.read(plug_register(listeners[number].controller, listeners[number].plug))
+    return listeners[number].errors == bus.MANY_ERRORS or state & IS_CONNECTED == 0 or state & HAS_CHANGED != 0
+
+def news(number: usize) -> array[u8, 8] | None:
+    """The first 8 bytes of what the device has said since the last call. This does
+    not wait, so that interrupts can use it."""
+    page = listeners[number].page
+    unsafe { state = transfer_in(page, 0).value.state }
+    if state & ACTIVE != 0:
+        return None
+    if state & HALTED != 0:
+        # Often it was a bad moment. Without a device, all moments are bad.
+        if listeners[number].errors < bus.MANY_ERRORS:
+            listeners[number].errors += 1
+            listen_again(number)
+        return None
+    listeners[number].errors = 0
+    unsafe { data = ptr[array[u8, 8]](page + DATA).value }
+    listen_again(number)
+    return data
+
+def new_address(index: usize) -> u32:
+    """A number for the next device, or 0 if there is none left."""
+    if controllers[index].addresses == 127:
+        return 0
+    controllers[index].addresses += 1
+    return controllers[index].addresses
+
+def plugs_of(index: usize) -> u32:
+    return controllers[index].plugs
+
+def plug_register(index: usize, plug: u32) -> usize:
+    """Plugs count from 1."""
+    return controllers[index].registers + FIRST_PLUG + usize(plug - 1) * 4
+
+def look_at_plug(index: usize, plug: u32) -> u32:
+    """The speed of the device in this plug, which then waits for an address, or 0
+    if there is none for this controller. It talks only to fast devices itself."""
+    register = plug_register(index, plug)
+    state = bus.read(register)
+    if state & IS_CONNECTED == 0:
+        return 0
+    if state & IS_ENABLED != 0 or state & LINES != LINES_OF_SLOW:
+        bus.write(register, state & ~(ALL_CHANGES | IS_ENABLED) | RESET_PLUG)
+        bus.wait(6)
+        bus.write(register, bus.read(register) & ~(ALL_CHANGES | RESET_PLUG))
+        bus.becomes(register, RESET_PLUG, 0, 2)
+        bus.wait(2)
+        bus.write(register, bus.read(register) | ALL_CHANGES)
+        if bus.read(register) & (IS_CONNECTED | IS_ENABLED) == IS_CONNECTED | IS_ENABLED:
+            return bus.HIGH_SPEED
+    log.line("USB 2 cannot use the slow device in plug ", u16(plug))
+    return 0
+
+def leave_bios(place: bus.PciDevice, extra: u32) -> None:
+    """The BIOS gives the controller away when it is asked (5.1)."""
+    if extra < 0x40 or bus.read_pci(place, extra) & 0xFF != 1:
+        return
+    bus.write_pci(place, extra, bus.read_pci(place, extra) | 0x01000000)
+    end = bus.ticks() + 100
+    while bus.read_pci(place, extra) & 0x10000 != 0 and bus.ticks() < end:
+        pass
+    # No more interrupts for the BIOS, and the old ones are forgotten.
+    bus.write_pci(place, extra + 4, 0xE0000000)
+
+def start_controller(place: bus.PciDevice) -> None:
+    if bus.kind_of(place) != EHCI:
+        return
+    base = bus.registers_of(place)
+    if base == 0:
+        return
+    limits = bus.read(base + 4)
+    is_shared = limits >> 12 & 15 != 0
+    if (is_shared and not can_share) or (not is_shared and controller_count == CONTROLLERS):
+        return  # The BIOS keeps it, and maybe the keyboard works that way.
+    leave_bios(place, bus.read(base + 8) >> 8 & 0xFC)
+    registers = base + usize(bus.read(base) & 0xFF)
+    # First it finishes what it is doing.
+    bus.write(registers + COMMAND, bus.read(registers + COMMAND) & ~(RUN | USE_FRAMES | USE_REQUESTS))
+    bus.becomes(registers + STATUS, IS_HALTED, IS_HALTED, 10)
+    bus.write(registers + COMMAND, RESET)
+    if not bus.becomes(registers + COMMAND, RESET, 0, 100):
+        return
+    if is_shared:
+        # All plugs go to the USB 1 controllers.
+        bus.write(registers + OWNER, 0)
+        return
+    pages = bus.new_pages(2)
+    if pages == 0:
+        return
+    index = controller_count
+    controllers[index] = Controller(registers, limits & 15, pages, pages + bus.PAGE, 0)
+    for frame in range(usize(1024)):
+        bus.write(pages + frame * 4, END)
+    # No interrupts: the timer looks for news often enough.
+    bus.write(registers + INTERRUPTS, 0)
+    if bus.read(base + 8) & 1 != 0:
+        bus.write(registers + UPPER_HALF, 0)
+    bus.write(registers + FRAMES, u32(pages))
+    bus.write(registers + REQUESTS, u32(pages + bus.PAGE))
+    bus.write(registers + COMMAND, 8 << 16 | USE_FRAMES | RUN)
+    if not bus.becomes(registers + STATUS, IS_HALTED, 0, 10):
+        return
+    bus.write(registers + OWNER, 1)
+    controller_count += 1
+    for plug in range(u32(1), controllers[index].plugs + 1):
+        register = plug_register(index, plug)
+        bus.write(register, bus.read(register) & ~ALL_CHANGES | HAS_POWER)
+    log.line("USB 2 controller started, plugs ", u16(controllers[index].plugs))

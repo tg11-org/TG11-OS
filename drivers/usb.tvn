@@ -1,85 +1,81 @@
 """Finds what is plugged into USB: starts the controllers, gives each device an
-address, and looks behind hubs. uhci.tvn and xhci.tvn talk to the controllers.
+address, and looks behind hubs. uhci.tvn, ehci.tvn and xhci.tvn talk to the
+controllers for USB 1, 2 and 3.
 
-A USB 2 controller (EHCI) shares its plugs with older ones, or with a USB 3
-controller in some PCs from Intel. Without a driver it leaves them all plugs,
-which is all that a keyboard needs. Where it has nobody to share them with, as in
-many PCs of 2009 to 2012, the BIOS keeps it. What is plugged in later is not
-noticed."""
-import core.memory as memory
+A USB 2 controller that shares its plugs with older ones leaves them all plugs,
+which is all that a keyboard needs. What is plugged in later is not noticed."""
+import ehci
 import log
 import uhci
 import usb_bus as bus
 import xhci
 
 const DEEPEST_HUB: u32 = 5
-const EHCI: u32 = 0x0C0320
 
-# Listeners of USB 3 controllers have numbers from here on.
-const MODERN: usize = 100
+# Listeners have numbers from here on, by the kind of their controller.
+const FAST_LISTENERS: usize = 100
+const MODERN_LISTENERS: usize = 200
 
 def ask(device: bus.Device, kind: u8, request: u8, value: u16, index: u16, size: usize) -> bool:
     """Sends a request to the device. If it is one for data, exactly `size` bytes
     are in `bus.answer` afterwards."""
-    if device.is_modern:
+    if device.kind == bus.MODERN:
         return xhci.ask(device, kind, request, value, index, size)
+    if device.kind == bus.FAST:
+        return ehci.ask(device, kind, request, value, index, size)
     return uhci.ask(device, kind, request, value, index, size)
 
 def listen(device: bus.Device, endpoint: u32, size: u32) -> usize | None:
     """Asks the device again and again whether it has news. The result is the
     number for `news`."""
-    if not device.is_modern:
+    if device.kind == bus.OLD:
         return uhci.listen(device, endpoint, size)
-    index = xhci.listen(device, endpoint, size)
+    is_modern = device.kind == bus.MODERN
+    index = xhci.listen(device, endpoint, size) if is_modern else ehci.listen(device, endpoint, size)
     if index is None:
         return None
-    return index + MODERN
+    return index + (MODERN_LISTENERS if is_modern else FAST_LISTENERS)
 
 def news(index: usize) -> array[u8, 8] | None:
     """The first 8 bytes of what the device has said since the last call. This does
     not wait, so that interrupts can use it."""
-    if index >= MODERN:
-        return xhci.news(index - MODERN)
+    if index >= MODERN_LISTENERS:
+        return xhci.news(index - MODERN_LISTENERS)
+    if index >= FAST_LISTENERS:
+        return ehci.news(index - FAST_LISTENERS)
     return uhci.news(index)
 
 def is_gone(index: usize) -> bool:
     """Whether the device no longer answers, for example because it was unplugged."""
-    if index >= MODERN:
-        return xhci.is_gone(index - MODERN)
+    if index >= MODERN_LISTENERS:
+        return xhci.is_gone(index - MODERN_LISTENERS)
+    if index >= FAST_LISTENERS:
+        return ehci.is_gone(index - FAST_LISTENERS)
     return uhci.is_gone(index)
 
-def release_plugs(place: bus.PciDevice) -> None:
-    """Resets a USB 2 controller, which then leaves its plugs to the others."""
-    if bus.kind_of(place) != EHCI:
-        return
-    base = usize(bus.read_pci(place, 0x10) & 0xFFFFFFF0)
-    if base == 0 or (bus.read_pci(place, 0x10) & 6 == 4 and bus.read_pci(place, 0x14) != 0):
-        return
-    bus.switch_on(place, bus.MEMORY)
-    unsafe:
-        size = memory.read_u32(base) & 0xFF
-        # The BIOS gives the controller away when it is asked.
-        owner = (memory.read_u32(base + 8) >> 8) & 0xFC
-        if owner >= 0x40 and bus.read_pci(place, owner) & 0xFF == 1:
-            bus.write_pci(place, owner, bus.read_pci(place, owner) | 0x01000000)
-            end = bus.ticks() + 100
-            while bus.read_pci(place, owner) & 0x10000 != 0 and bus.ticks() < end:
-                pass
-            bus.write_pci(place, owner + 4, 0xE0000000)
-        command = ptr[u32](base + usize(size))
-        command.value = command.value & 0xFFFFFFFE
-        # First it finishes what it is doing.
-        end = bus.ticks() + 10
-        while command[1] & 0x1000 == 0 and bus.ticks() < end:
-            pass
-        command.value = 2
-        while command.value & 2 != 0 and bus.ticks() < end + 10:
-            pass
-        command[16] = 0
+def join(device: bus.Device) -> bus.Device | None:
+    """Gives the new device an address. Until then it answers to 0."""
+    if device.kind == bus.MODERN:
+        return xhci.join(device)
+    var joined = device
+    joined.packet = 64 if device.speed == bus.HIGH_SPEED else 8
+    if not ask(joined, 0x80, bus.GET_DESCRIPTOR, 0x0100, 0, 8):
+        return None
+    packet = bus.answer[7]
+    if packet != 8 and packet != 16 and packet != 32 and packet != 64:
+        return None
+    joined.packet = u32(packet)
+    index = device.controller
+    address = ehci.new_address(index) if device.kind == bus.FAST else uhci.new_address(index)
+    if address == 0 or not ask(joined, 0, bus.SET_ADDRESS, u16(address), 0, 0):
+        return None
+    bus.wait(2)
+    joined.address = address
+    return joined
 
 def set_up(new: bus.Device, depth: u32, found: (bus.Device) -> None) -> bool:
     """Gives the new device an address and switches it on."""
-    joined = xhci.join(new) if new.is_modern else uhci.join(new)
+    joined = join(new)
     if joined is None:
         return false
     var device = joined
@@ -130,7 +126,7 @@ def look_behind_hub(hub: bus.Device, depth: u32, found: (bus.Device) -> None) ->
         return
     plugs, delay = u16(bus.answer[2]), u64(bus.answer[5])
     pause = u32(bus.answer[3] >> 5 & 3)
-    if hub.is_modern and not xhci.be_hub(hub, u32(plugs), pause):
+    if hub.kind == bus.MODERN and not xhci.be_hub(hub, u32(plugs), pause):
         return
     for plug in range(u16(1), plugs + 1):
         # Power for the plug.
@@ -147,36 +143,40 @@ def look_behind_hub(hub: bus.Device, depth: u32, found: (bus.Device) -> None) ->
         if ask(hub, 0xA3, bus.GET_STATUS, 0, plug, 4) and bus.u16_at(0) & 2 != 0:
             set_up(behind(hub, depth, plug, bus.u16_at(0)), depth + 1, found)
 
-def look_at_old_plug(index: usize, plug: u16, found: (bus.Device) -> None) -> None:
-    speed = uhci.look_at_plug(index, plug)
-    if speed != 0:
-        set_up(bus.Device(false, index, 0, speed, 8, 0, 0, 0, 0, 0, 0), 0, found)
+def look_at_plug(kind: u32, index: usize, plug: u32) -> u32:
+    if kind == bus.MODERN:
+        return xhci.look_at_plug(index, plug)
+    if kind == bus.FAST:
+        return ehci.look_at_plug(index, plug)
+    return uhci.look_at_plug(index, u16(plug - 1))
 
-def look_at_modern_plug(index: usize, plug: u32, found: (bus.Device) -> None) -> None:
-    # Some devices need a second reset before they answer.
-    for attempt in range(3):
-        speed = xhci.look_at_plug(index, plug)
-        if speed == 0:
-            return
-        if set_up(bus.Device(true, index, 0, speed, 8, 0, 0, plug, 0, 0, 0), 0, found):
-            return
+def look_at_plugs(kind: u32, index: usize, plugs: u32, found: (bus.Device) -> None) -> None:
+    for plug in range(u32(1), plugs + 1):
+        # Some devices need a second reset before they answer.
+        for attempt in range(3):
+            speed = look_at_plug(kind, index, plug)
+            if speed == 0:
+                break
+            if set_up(bus.Device(kind, index, 0, speed, 8, 0, 0, plug, 0, 0, 0), 0, found):
+                break
 
 def start(found: (bus.Device) -> None) -> None:
     """Starts all controllers, and calls the function for each device. Its
     description is in `bus.answer` then. This needs the clock and interrupts."""
     bus.visit_pci(uhci.start_controller)
     bus.visit_pci(xhci.start_controller)
-    if uhci.controller_count == 0 and xhci.controller_count == 0:
+    if uhci.controller_count > 0:
+        ehci.can_share = true
+    bus.visit_pci(ehci.start_controller)
+    if uhci.controller_count + ehci.controller_count + xhci.controller_count == 0:
         # Then the BIOS may be the only one who can use the keyboard.
         return
-    if uhci.controller_count > 0 or xhci.has_taken_plugs:
-        bus.visit_pci(release_plugs)
     # What is plugged in has a moment to wake up.
     bus.wait(20)
     for index in range(uhci.controller_count):
-        for plug in range(uhci.PLUGS):
-            look_at_old_plug(index, plug, found)
+        look_at_plugs(bus.OLD, index, u32(uhci.PLUGS), found)
+    for index in range(ehci.controller_count):
+        look_at_plugs(bus.FAST, index, ehci.plugs_of(index), found)
     for index in range(xhci.controller_count):
-        for plug in range(u32(1), xhci.plugs_of(index) + 1):
-            look_at_modern_plug(index, plug, found)
+        look_at_plugs(bus.MODERN, index, xhci.plugs_of(index), found)
     xhci.is_starting = false
