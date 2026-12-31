@@ -32,6 +32,8 @@ int string_starts_with(const char *text, const char *prefix);
 int string_equals_ci(const char *a, const char *b);
 int string_equals(const char *a, const char *b);
 void run_command_dispatch(void);
+void terminal_history_add(const char *command);
+const char *terminal_history_entry(int back);
 unsigned char rtc_read(unsigned char reg);
 int fat_resolve_path(const char *input, char *out, unsigned long out_size);
 int fat_mode_active(void);

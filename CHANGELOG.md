@@ -14,6 +14,9 @@
 - The desktop moved from `kernel/terminal.c` to `kernel/gui.c`; what the two share is in `include/terminal_internal.h`.
 
 ### Fixed
+- Desktop: the arrow keys, Home, End and Delete work on the command line of terminal windows; before, they typed digits. Up and down go through earlier commands, also those from the text console. A command can now be longer than a row.
+- Desktop: scripts and BASIC programs opened from Files keep their colors, and show up to 32 KB of output instead of 4.
+- Desktop: text in menus and title bars is readable in all themes. Neon Orange had black text on dark gray.
 - The PS/2 mouse, in C and in Temvryn: an old key press or a late answer could be taken for the mouse's settings or movements, so the pointer jumped or stood still. The driver now restarts the mouse with everything else quiet, drops what nobody asked for, and finds the start of a packet again after a pause. Keyboard and mouse interrupts check whose byte is waiting.
 - TCP lost data: it confirmed bytes that did not fit into its 4 KB buffer. It now confirms only what it keeps, tells the sender how much room is left, sends lost packets again, and handles missing, repeated and damaged packets.
 - New tasks started with interrupts off, so the timer stood still while a shell command ran and timeouts in the network code never ended. Task switches can no longer be interrupted halfway.

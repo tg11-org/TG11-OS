@@ -5108,6 +5108,24 @@ static void handle_tab(void)
 	}
 }
 
+/* The commands that were entered, for the desktop's terminal windows */
+void terminal_history_add(const char *command)
+{
+	unsigned long i;
+	for (i = 0; command[i] && i + 1 < INPUT_BUFFER_SIZE; i++) input_buffer[i] = command[i];
+	input_buffer[i] = '\0';
+	input_length = i;
+	history_push();
+}
+
+/* back: 1 for the last command, 2 for the one before it, and so on. 0 if there
+   are not that many. */
+const char *terminal_history_entry(int back)
+{
+	if (back < 1 || back > history_count) return (void *)0;
+	return history[(history_start + history_count - back) % HISTORY_SIZE];
+}
+
 /* ================================================================== */
 /* Scancode → character tables                                        */
 /* ================================================================== */

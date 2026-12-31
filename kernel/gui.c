@@ -117,9 +117,9 @@ static struct gui_theme gui_themes[GUI_THEME_COUNT] = {
 	},
 	{ /* 5: Neon Orange (cyberpunk) */
 		"Neon Orange",
-		0x0A0A0A, 0x141414, 0xFF6600, 0xFF4400, 0x331100, 0x000000,
+		0x0A0A0A, 0x141414, 0xFF6600, 0xFF4400, 0x331100, 0xFF6600,
 		0xFF6600, 0x0A0A0A, 0xFF0000, 0x000000, 0xFF6600, 0x000000,
-		0xFF4400, 0x000000, 0xFF6600, 0x1A1A1A, 0xFF6600, 0x000000, 0x662200
+		0xFF4400, 0x000000, 0xFF6600, 0x1A1A1A, 0xFF6600, 0xFF6600, 0x662200
 	},
 	{ /* 6: Neon Blue (cyberpunk) */
 		"Neon Blue",
@@ -187,6 +187,31 @@ static int gui_theme_menu_open = 0; /* submenu state */
 #define GUI_COL_MENU_TEXT  gui_themes[gui_current_theme].menu_text
 #define GUI_COL_MENU_SEP   gui_themes[gui_current_theme].menu_sep
 
+/* How bright a color looks: 0 for black, about 650 million for white. */
+static unsigned long gui_brightness(unsigned int color)
+{
+	unsigned long r = (color >> 16) & 0xFF, g = (color >> 8) & 0xFF, b = color & 0xFF;
+	return r * r * 2126 + g * g * 7152 + b * b * 722;
+}
+
+/* The contrast between two colors, times 10: from 10 to 210. */
+static unsigned long gui_contrast(unsigned int a, unsigned int b)
+{
+	unsigned long x = gui_brightness(a), y = gui_brightness(b);
+	unsigned long least = 32512500UL; /* no screen is quite black */
+	if (x < y) { unsigned long t = x; x = y; y = t; }
+	return (x + least) * 10 / (y + least);
+}
+
+/* The color for text on this background: the one of the theme, or black or
+   white if that is hard to read there. Themes have one text color for menus
+   and title bars, but the highlight can be close to it. */
+static unsigned int gui_readable(unsigned int text, unsigned int bg)
+{
+	if (gui_contrast(text, bg) >= 23) return text;
+	return gui_contrast(0xFFFFFF, bg) > gui_contrast(0x000000, bg) ? 0xFFFFFF : 0x000000;
+}
+
 struct gui_window {
 	int x, y;              /* pixel position, top-left */
 	int w, h;              /* pixel size (total including decorations) */
@@ -201,6 +226,13 @@ struct gui_window {
 	int text_col, text_row;   /* current cursor in text grid */
 	int text_cols, text_rows; /* grid dimensions */
 	int scroll_offset;
+	/* Terminal: the command being typed */
+	char line[INPUT_BUFFER_SIZE];
+	int line_len;
+	int line_pos;     /* where the next character goes */
+	int line_start;   /* its first cell in the text grid, or -1 before the first key */
+	int line_recall;  /* how far the arrow keys went back in the history */
+	char line_draft[INPUT_BUFFER_SIZE]; /* what was typed before that */
 	/* Paint-specific state */
 	unsigned int paint_color;   /* current drawing color */
 	int paint_drawing;          /* mouse held down = drawing */
@@ -236,6 +268,8 @@ static int gui_start_menu_open = 0;
 
 /* Forward declarations for GUI helpers */
 static void gui_draw_start_menu(void);
+static void gui_line_reset(struct gui_window *win);
+static void gui_run_command(int widx);
 
 /* Paint palette colors */
 static const unsigned int gui_paint_palette[GUI_PAINT_COLORS] = {
@@ -260,6 +294,8 @@ static int gui_mouse_prev_x = 0;
 static int gui_mouse_prev_y = 0;
 static int gui_mouse_buttons = 0;
 static int gui_mouse_prev_buttons = 0;
+/* The last scancode was 0xE0, which arrow keys and others start with */
+static int gui_key_extended = 0;
 /* Save area under cursor */
 static unsigned int gui_cursor_save[GUI_CURSOR_W * GUI_CURSOR_H];
 static int gui_cursor_saved = 0;
@@ -499,7 +535,8 @@ static void gui_draw_taskbar_items(void)
 
 	/* Start button */
 	screen_fb_fill_rect(bx, by, 56, bh, GUI_COL_START_BG);
-	screen_fb_draw_string(bx + 8, by + (bh - screen_fb_cell_h()) / 2, "Start", GUI_COL_START_FG, GUI_COL_START_BG);
+	screen_fb_draw_string(bx + 8, by + (bh - screen_fb_cell_h()) / 2, "Start",
+		gui_readable(GUI_COL_START_FG, GUI_COL_START_BG), GUI_COL_START_BG);
 
 	/* Window buttons, in the order in which the windows were opened */
 	for (i = 0; i < gui_window_count; i++)
@@ -744,7 +781,7 @@ static void gui_draw_window(int idx)
 			win->w - GUI_BORDER_W * 2 - 44, GUI_TITLEBAR_H);
 		screen_fb_draw_string((unsigned int)(win->x + GUI_BORDER_W + 6),
 			(unsigned int)(win->y + GUI_BORDER_W + (GUI_TITLEBAR_H - fh) / 2),
-			win->title, GUI_COL_TITLE_TEXT, tb_color);
+			win->title, gui_readable(GUI_COL_TITLE_TEXT, tb_color), tb_color);
 		screen_fb_reset_clip();
 	}
 
@@ -753,7 +790,7 @@ static void gui_draw_window(int idx)
 		unsigned int mbx = (unsigned int)(win->x + win->w - GUI_BORDER_W - 40);
 		unsigned int mby = (unsigned int)(win->y + GUI_BORDER_W + 2);
 		screen_fb_fill_rect(mbx, mby, 18, 18, GUI_COL_BORDER);
-		screen_fb_fill_rect(mbx + 5, mby + 12, 8, 2, GUI_COL_TITLE_TEXT);
+		screen_fb_fill_rect(mbx + 5, mby + 12, 8, 2, gui_readable(GUI_COL_TITLE_TEXT, GUI_COL_BORDER));
 	}
 
 	/* Close button (right side of title bar) */
@@ -1321,6 +1358,7 @@ static int gui_create_terminal_window(void)
 	win->text_col = 0;
 	win->text_row = 0;
 	win->scroll_offset = 0;
+	gui_line_reset(win);
 
 	{
 		const char *t = "Terminal";
@@ -2028,24 +2066,7 @@ static void gui_explorer_open_selected(struct gui_window *win)
 					}
 					input_buffer[ki] = '\0';
 					input_length = ki;
-					terminal_output_capture = 1;
-					{
-						static char gui_script_cap[4096];
-						terminal_output_buf = gui_script_cap;
-						terminal_output_buf_size = sizeof(gui_script_cap);
-						terminal_output_buf_len = 0;
-					}
-					suppress_prompt = 1;
-					run_command_dispatch();
-					suppress_prompt = 0;
-					terminal_output_capture = 0;
-					{
-						unsigned long oi;
-						for (oi = 0; oi < terminal_output_buf_len; oi++)
-							gui_win_putc(widx, terminal_output_buf[oi]);
-					}
-					terminal_output_buf = (void *)0;
-					terminal_output_buf_len = 0;
+					gui_run_command(widx);
 				}
 				gui_win_write(widx, "> ");
 			}
@@ -2082,24 +2103,7 @@ static void gui_explorer_open_selected(struct gui_window *win)
 					}
 					input_buffer[ki] = '\0';
 					input_length = ki;
-					terminal_output_capture = 1;
-					{
-						static char gui_basic_cap[4096];
-						terminal_output_buf = gui_basic_cap;
-						terminal_output_buf_size = sizeof(gui_basic_cap);
-						terminal_output_buf_len = 0;
-					}
-					suppress_prompt = 1;
-					run_command_dispatch();
-					suppress_prompt = 0;
-					terminal_output_capture = 0;
-					{
-						unsigned long oi;
-						for (oi = 0; oi < terminal_output_buf_len; oi++)
-							gui_win_putc(widx, terminal_output_buf[oi]);
-					}
-					terminal_output_buf = (void *)0;
-					terminal_output_buf_len = 0;
+					gui_run_command(widx);
 				}
 				gui_win_write(widx, "> ");
 			}
@@ -2193,10 +2197,12 @@ static void gui_draw_start_menu(void)
 				screen_fb_fill_rect((unsigned int)mx, (unsigned int)iy,
 					GUI_MENU_W, GUI_MENU_ITEM_H, GUI_COL_MENU_HL);
 			}
-			screen_fb_draw_string((unsigned int)(mx + 12),
-				(unsigned int)(iy + (GUI_MENU_ITEM_H - fh) / 2),
-				gui_menu_labels[i], GUI_COL_MENU_TEXT,
-				hovering ? GUI_COL_MENU_HL : GUI_COL_MENU_BG);
+			{
+				unsigned int item_bg = hovering ? GUI_COL_MENU_HL : GUI_COL_MENU_BG;
+				screen_fb_draw_string((unsigned int)(mx + 12),
+					(unsigned int)(iy + (GUI_MENU_ITEM_H - fh) / 2),
+					gui_menu_labels[i], gui_readable(GUI_COL_MENU_TEXT, item_bg), item_bg);
+			}
 
 			/* Auto-open/close theme submenu on hover */
 			if (i == 5) /* Theme item */
@@ -2240,11 +2246,13 @@ static void gui_draw_start_menu(void)
 			/* Draw color swatch */
 			screen_fb_fill_rect((unsigned int)(smx + 6), (unsigned int)(siy + 6),
 				12, GUI_MENU_ITEM_H - 12, gui_themes[i].desktop);
-			screen_fb_draw_string((unsigned int)(smx + 22),
-				(unsigned int)(siy + (GUI_MENU_ITEM_H - fh) / 2),
-				gui_themes[i].name, GUI_COL_MENU_TEXT,
-				(th_hover) ? GUI_COL_MENU_HL :
-				(i == gui_current_theme) ? 0x333355 : GUI_COL_MENU_BG);
+			{
+				unsigned int item_bg = th_hover ? GUI_COL_MENU_HL :
+					(i == gui_current_theme) ? 0x333355 : GUI_COL_MENU_BG;
+				screen_fb_draw_string((unsigned int)(smx + 22),
+					(unsigned int)(siy + (GUI_MENU_ITEM_H - fh) / 2),
+					gui_themes[i].name, gui_readable(GUI_COL_MENU_TEXT, item_bg), item_bg);
+			}
 			/* Checkmark for active theme */
 			if (i == gui_current_theme)
 				screen_fb_draw_char((unsigned int)(smx + smw - 16),
@@ -2327,11 +2335,26 @@ static int gui_hit_start_button(int px, int py)
 	return (px >= bx && px < bx + bw && py >= by && py < by + bh);
 }
 
+static void gui_win_scroll(struct gui_window *win)
+{
+	int i;
+	int last = win->text_cols * (win->text_rows - 1);
+	for (i = 0; i < last; i++)
+	{
+		win->text[i] = win->text[i + win->text_cols];
+		win->attrs[i] = win->attrs[i + win->text_cols];
+	}
+	for (i = last; i < last + win->text_cols; i++)
+	{
+		win->text[i] = ' ';
+		win->attrs[i] = terminal_text_color;
+	}
+}
+
 /* Write a character to the focused terminal window */
 static void gui_win_putc_attr(int widx, char c, unsigned char attr)
 {
 	struct gui_window *win;
-	int i;
 	if (widx < 0 || widx >= gui_window_count) return;
 	win = &gui_windows[widx];
 
@@ -2357,17 +2380,7 @@ static void gui_win_putc_attr(int widx, char c, unsigned char attr)
 		}
 		if (win->text_row >= win->text_rows)
 		{
-			/* Scroll up */
-			for (i = 0; i < win->text_cols * (win->text_rows - 1); i++)
-			{
-				win->text[i] = win->text[i + win->text_cols];
-				win->attrs[i] = win->attrs[i + win->text_cols];
-			}
-			for (i = win->text_cols * (win->text_rows - 1); i < win->text_cols * win->text_rows; i++)
-			{
-				win->text[i] = ' ';
-				win->attrs[i] = terminal_text_color;
-			}
+			gui_win_scroll(win);
 			win->text_row = win->text_rows - 1;
 		}
 		{
@@ -2381,18 +2394,152 @@ static void gui_win_putc_attr(int widx, char c, unsigned char attr)
 	/* Handle scroll when past bottom */
 	if (win->text_row >= win->text_rows)
 	{
-		for (i = 0; i < win->text_cols * (win->text_rows - 1); i++)
-		{
-			win->text[i] = win->text[i + win->text_cols];
-			win->attrs[i] = win->attrs[i + win->text_cols];
-		}
-		for (i = win->text_cols * (win->text_rows - 1); i < win->text_cols * win->text_rows; i++)
-		{
-			win->text[i] = ' ';
-			win->attrs[i] = terminal_text_color;
-		}
+		gui_win_scroll(win);
 		win->text_row = win->text_rows - 1;
 	}
+}
+
+/* ── The command line of terminal windows ─────────────────────────── */
+
+static void gui_line_reset(struct gui_window *win)
+{
+	win->line[0] = '\0';
+	win->line_len = 0;
+	win->line_pos = 0;
+	win->line_start = -1;
+	win->line_recall = 0;
+}
+
+/* Show the line and put the cursor in it. It had old_len characters before. */
+static void gui_line_draw(struct gui_window *win, int old_len)
+{
+	int i;
+	int count = win->line_len > old_len ? win->line_len : old_len;
+	int cells = win->text_cols * win->text_rows;
+	while (win->line_start + win->line_len >= cells)
+	{
+		gui_win_scroll(win);
+		win->line_start -= win->text_cols;
+	}
+	for (i = 0; i < count && win->line_start + i < cells; i++)
+	{
+		win->text[win->line_start + i] = i < win->line_len ? win->line[i] : ' ';
+		win->attrs[win->line_start + i] = terminal_text_color;
+	}
+	win->text_row = (win->line_start + win->line_pos) / win->text_cols;
+	win->text_col = (win->line_start + win->line_pos) % win->text_cols;
+}
+
+static void gui_line_set(struct gui_window *win, const char *text)
+{
+	int old_len = win->line_len;
+	int i = 0;
+	while (text[i] && i < INPUT_BUFFER_SIZE - 2) { win->line[i] = text[i]; i++; }
+	win->line[i] = '\0';
+	win->line_len = i;
+	win->line_pos = i;
+	gui_line_draw(win, old_len);
+}
+
+/* Up and down: go through the commands that were entered before. */
+static void gui_line_recall(struct gui_window *win, int change)
+{
+	int back = win->line_recall + change;
+	const char *text = back > 0 ? terminal_history_entry(back) : win->line_draft;
+	if (back < 0 || text == (void *)0) return;
+	if (win->line_recall == 0)
+	{
+		int i;
+		for (i = 0; i <= win->line_len; i++) win->line_draft[i] = win->line[i];
+	}
+	win->line_recall = back;
+	gui_line_set(win, text);
+}
+
+static void gui_line_delete(struct gui_window *win, int at)
+{
+	int i;
+	if (at < 0 || at >= win->line_len) return;
+	for (i = at; i < win->line_len; i++) win->line[i] = win->line[i + 1];
+	win->line_len--;
+	win->line_pos = at;
+	gui_line_draw(win, win->line_len + 1);
+}
+
+static void gui_line_insert(struct gui_window *win, char c)
+{
+	int i;
+	if (win->line_len >= INPUT_BUFFER_SIZE - 2) return;
+	for (i = win->line_len; i >= win->line_pos; i--) win->line[i + 1] = win->line[i];
+	win->line[win->line_pos++] = c;
+	win->line_len++;
+	gui_line_draw(win, win->line_len - 1);
+}
+
+/* Any key but Enter. is_extended: it came after 0xE0, so 0x48 is the arrow up
+   and not the 8 of the number pad. */
+static void gui_line_key(struct gui_window *win, unsigned char sc, int is_extended)
+{
+	if (win->line_start < 0) win->line_start = win->text_row * win->text_cols + win->text_col;
+	if (sc == 0x0E) gui_line_delete(win, win->line_pos - 1); /* Backspace */
+	else if (is_extended && sc != 0x35) /* 0x35: the / of the number pad */
+	{
+		if (sc == 0x48) gui_line_recall(win, 1);
+		else if (sc == 0x50) gui_line_recall(win, -1);
+		else if (sc == 0x53) gui_line_delete(win, win->line_pos);
+		else
+		{
+			if (sc == 0x4B && win->line_pos > 0) win->line_pos--;
+			else if (sc == 0x4D && win->line_pos < win->line_len) win->line_pos++;
+			else if (sc == 0x47) win->line_pos = 0;
+			else if (sc == 0x4F) win->line_pos = win->line_len;
+			gui_line_draw(win, win->line_len);
+		}
+	}
+	else
+	{
+		char c = is_extended ? '/' : translate_scancode(sc);
+		if (c != '\0') gui_line_insert(win, c);
+	}
+}
+
+/* Run the command in input_buffer and show its output, with its colors, in
+   this terminal window. */
+static void gui_run_command(int widx)
+{
+	static char output[32768];
+	static unsigned char output_attrs[32768];
+	unsigned char old_text_color = terminal_text_color;
+	unsigned long oi;
+	terminal_output_capture = 1;
+	terminal_output_buf = output;
+	terminal_output_buf_size = sizeof(output);
+	terminal_output_buf_len = 0;
+	terminal_output_attr_buf = output_attrs;
+	terminal_output_attr_size = sizeof(output_attrs);
+	screen_set_color(terminal_text_color);
+	suppress_prompt = 1;
+	run_command_dispatch();
+	suppress_prompt = 0;
+	terminal_output_capture = 0;
+	terminal_output_attr_buf = (void *)0;
+	terminal_output_attr_size = 0;
+	screen_set_color(terminal_text_color);
+	/* Commands like 'color text' or 'theme' change the default text colour:
+	   recolour what is already in the window so the change shows straight
+	   away, like a real console. */
+	if (terminal_text_color != old_text_color && widx >= 0 && widx < gui_window_count &&
+	    gui_windows[widx].wtype == GUI_WTYPE_TERMINAL)
+	{
+		struct gui_window *cw = &gui_windows[widx];
+		int ai;
+		for (ai = 0; ai < cw->text_cols * cw->text_rows; ai++)
+			if (cw->attrs[ai] == old_text_color) cw->attrs[ai] = terminal_text_color;
+	}
+	for (oi = 0; oi < terminal_output_buf_len; oi++)
+		gui_win_putc_attr(widx, output[oi], oi < sizeof(output_attrs) ? output_attrs[oi] : terminal_text_color);
+	terminal_output_buf = (void *)0;
+	terminal_output_buf_len = 0;
 }
 
 static void gui_win_putc(int widx, char c)
@@ -2970,7 +3117,12 @@ static void gui_event_loop(void)
 		while (scancode_queue_tail != scancode_queue_head)
 		{
 			unsigned char sc = scancode_queue[scancode_queue_tail];
+			int is_extended = gui_key_extended;
 			scancode_queue_tail = (scancode_queue_tail + 1) % SCANCODE_QUEUE_SIZE;
+			gui_key_extended = (sc == 0xE0);
+
+			/* Some keyboards wrap arrow keys in Shift codes that nobody pressed */
+			if (is_extended && ((sc & 0x7F) == 0x2A || (sc & 0x7F) == 0x36)) continue;
 
 			/* Modifier tracking */
 			if (sc == 0x2A || sc == 0x36) { shift_held = 1; continue; }
@@ -3412,28 +3564,21 @@ static void gui_event_loop(void)
 
 				/* ── TERMINAL window keyboard handling (original) ── */
 				{
-					char c = translate_scancode(sc);
 					if (sc == 0x1C) /* Enter */
 					{
+						/* The next prompt goes below the whole line */
+						fwin->line_pos = fwin->line_len;
+						if (fwin->line_start >= 0) gui_line_draw(fwin, fwin->line_len);
 						gui_win_putc(gui_focused, '\n');
 						{
 							char cmd[128];
-							int ci = 0, ti;
-							int row = (fwin->text_col == 0 && fwin->text_row > 0) ? fwin->text_row - 1 : fwin->text_row;
-							int off = row * fwin->text_cols;
-							ti = off;
-							while (ti < off + fwin->text_cols && fwin->text[ti] == '>' ) ti++;
-							while (ti < off + fwin->text_cols && fwin->text[ti] == ' ') ti++;
-							while (ti < off + fwin->text_cols && fwin->text[ti] != ' ' && fwin->text[ti] != '\0' && ci < 126)
-								cmd[ci++] = fwin->text[ti++];
-							while (ti < off + fwin->text_cols && ci < 126)
-							{
-								if (fwin->text[ti] == ' ' && (ti + 1 >= off + fwin->text_cols || fwin->text[ti + 1] == ' '))
-									break;
-								cmd[ci++] = fwin->text[ti++];
-							}
+							int ci = 0, ti = 0;
+							while (fwin->line[ti] == ' ') ti++;
+							while (fwin->line[ti] && ci < 126) cmd[ci++] = fwin->line[ti++];
 							cmd[ci] = '\0';
 							while (ci > 0 && cmd[ci - 1] == ' ') cmd[--ci] = '\0';
+							gui_line_reset(fwin);
+							if (ci > 0) terminal_history_add(cmd);
 
 							if (string_equals(cmd, "exit") || string_equals(cmd, "quit"))
 							{
@@ -3498,63 +3643,16 @@ static void gui_event_loop(void)
 								while (cmd[ki] && ki + 1 < INPUT_BUFFER_SIZE) { input_buffer[ki] = cmd[ki]; ki++; }
 								input_buffer[ki] = '\0';
 								input_length = ki;
-
-								unsigned char old_text_color = terminal_text_color;
-								int cmd_widx = gui_focused;
-								static char gui_capture_buf[32768];
-								static unsigned char gui_capture_attrs[32768];
-								terminal_output_capture = 1;
-								terminal_output_buf = gui_capture_buf;
-								terminal_output_buf_size = sizeof(gui_capture_buf);
-								terminal_output_buf_len = 0;
-								terminal_output_attr_buf = gui_capture_attrs;
-								terminal_output_attr_size = sizeof(gui_capture_attrs);
-								screen_set_color(terminal_text_color);
-								suppress_prompt = 1;
-								run_command_dispatch();
-								suppress_prompt = 0;
-								terminal_output_capture = 0;
-								terminal_output_attr_buf = (void *)0;
-								terminal_output_attr_size = 0;
-								screen_set_color(terminal_text_color);
-								/* Commands like 'color text' or 'theme' change the default
-								   text colour: recolour what is already in the window so
-								   the change shows straight away, like a real console. */
-								if (terminal_text_color != old_text_color &&
-								    cmd_widx >= 0 && cmd_widx < gui_window_count &&
-								    gui_windows[cmd_widx].wtype == GUI_WTYPE_TERMINAL)
-								{
-									struct gui_window *cw = &gui_windows[cmd_widx];
-									int ai;
-									for (ai = 0; ai < cw->text_cols * cw->text_rows; ai++)
-										if (cw->attrs[ai] == old_text_color) cw->attrs[ai] = terminal_text_color;
-								}
-								{
-									unsigned long oi;
-									for (oi = 0; oi < terminal_output_buf_len; oi++)
-										gui_win_putc_attr(cmd_widx, terminal_output_buf[oi],
-											oi < sizeof(gui_capture_attrs) ? gui_capture_attrs[oi] : terminal_text_color);
-								}
-								terminal_output_buf = (void *)0;
-								terminal_output_buf_len = 0;
+								gui_run_command(gui_focused);
 							}
 						}
 						if (gui_focused >= 0 && gui_focused < gui_window_count)
 							gui_win_write(gui_focused, "> ");
 						need_redraw = 1;
 					}
-					else if (sc == 0x0E) /* Backspace */
+					else
 					{
-						if (fwin->text_col > 2)
-						{
-							fwin->text_col--;
-							fwin->text[fwin->text_row * fwin->text_cols + fwin->text_col] = ' ';
-							need_redraw = 1;
-						}
-					}
-					else if (c != '\0')
-					{
-						gui_win_putc(gui_focused, c);
+						gui_line_key(fwin, sc, is_extended);
 						need_redraw = 1;
 					}
 				}
